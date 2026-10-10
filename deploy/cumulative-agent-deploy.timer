@@ -1,0 +1,11 @@
+[Unit]
+Description=Process local project deployment requests
+
+[Timer]
+OnBootSec=10
+OnUnitInactiveSec=3
+AccuracySec=1
+Unit=cumulative-agent-deploy.service
+
+[Install]
+WantedBy=timers.target

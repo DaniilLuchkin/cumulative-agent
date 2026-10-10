@@ -49,8 +49,15 @@ class Router:
         background_spent = self.repo.one("SELECT COALESCE(SUM(COALESCE(charged_cost,reserved_cost)),0) cost FROM task_runs WHERE background=1 AND (started_at>=? OR status='running')", (day,))["cost"]
         task_spent = self.repo.one("SELECT COALESCE(SUM(COALESCE(charged_cost,reserved_cost)),0) cost FROM task_runs WHERE task_id=?", (task.id,))["cost"]
         candidates = []
+        daily = self.repo.get_setting('openrouter_daily_selection', {}) if self.settings.openrouter_daily_ranking else {}
         for model in self.repo.models():
             if not model.enabled or model.provider not in self.supported:
+                continue
+            cooldown=self.repo.get_setting('model_cooldown:'+model.id)
+            if cooldown and cooldown>current.isoformat():continue
+            if model.provider=='chatgpt_codex' and (task.complexity!='complex' or model.id!='gpt-6.1-sol'):
+                continue
+            if task.complexity=='complex' and 'chatgpt_codex' in self.supported and not task.preferred_model and model.provider!='chatgpt_codex':
                 continue
             cooldown=self.repo.get_setting('provider_cooldown:'+model.provider)
             if cooldown and cooldown>current.isoformat():continue
@@ -65,6 +72,9 @@ class Router:
                 continue
             if not set(task.required_capabilities) <= set(model.capabilities):
                 continue
+            if model.provider == 'chatgpt_codex':
+                if not observation or data.get('status') != 'observed' or (current-datetime.fromisoformat(data['observed_at'])).total_seconds()>120 or not data.get('policy',{}).get('allowed'):
+                    continue
             observed_context=observed.get('context_size',model.context_size) if observation and observed else model.context_size
             observed_output=(observed.get('max_output_tokens') if observation and observed else None) or model.max_output_tokens
             output = min(model.max_output_tokens,observed_output, cap - input_bound, min(model.context_size,observed_context) - input_bound)
@@ -110,4 +120,14 @@ class Router:
                                        reasons=[f"Подходит группе: {group}; требуемые возможности доступны.", f"Качество {quality:.2f}, успешность {reliability:.2f}: {n} похожих запусков, {rated} оценок.", f"Ожидаемая задержка {latency:.1f} с; максимальный расход ${cost:.6f}.", f"Бонус за скорый сброс квоты: {quota:.1f}." if quota else "Цена, контекст и лимиты укладываются в настройки."]))
         if not candidates:
             raise Blocked("No enabled provider/model satisfies capabilities, context, quota and cost limits")
-        return max(candidates, key=lambda d: (d.score, d.model))
+        def priority(decision):
+            if not task.preferred_model and decision.provider=='openrouter' and daily.get('primary'):
+                if decision.model==daily['primary']:return 2
+                if decision.model==daily.get('fallback'):return 1
+            return 0
+        chosen=max(candidates, key=lambda d: (priority(d), d.score, d.model))
+        if priority(chosen):
+            route='primary' if priority(chosen)==2 else 'fallback'
+            chosen.evidence.update(daily_ranking_source=daily.get('source'),daily_ranking_updated_at=daily.get('ranking_updated_at'),daily_route=route)
+            chosen.reasons.insert(0,'Ежедневный рейтинг shir-man.com: '+('основная бесплатная модель.' if route=='primary' else 'резервная бесплатная модель; основная сейчас недоступна или не подходит.'))
+        return chosen

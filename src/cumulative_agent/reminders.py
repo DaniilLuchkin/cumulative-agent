@@ -34,23 +34,23 @@ class Reminders:
     def tick(self,current=None):
         current=current or datetime.now(timezone.utc)
         owners=telegram_owner_ids(self.repo,self.settings)
-        rows=self.repo.all("""SELECT * FROM tasks WHERE type='user' AND json_extract(payload,'$.deadline') IS NOT NULL
-            AND (status NOT IN ('done','cancelled') OR (status='done' AND json_extract(payload,'$.recurrence') IS NOT NULL
+        rows=self.repo.all("""SELECT * FROM tasks WHERE type='user' AND (json_extract(payload,'$.deadline') IS NOT NULL OR json_extract(payload,'$.recurrence')='project_changes')
+            AND (status NOT IN ('done','failed','cancelled') OR (status IN ('done','failed') AND json_extract(payload,'$.recurrence') IS NOT NULL
             AND NOT EXISTS(SELECT 1 FROM settings s WHERE s.key='recurrence_created:' || tasks.id)))""")
         for row in rows:
             task=self.repo.decode_task(row)
-            if task.status=='done' and task.recurrence:
+            if task.status in ('done','failed') and task.recurrence:
                 spec={key:getattr(task,key) for key in TaskCreate.model_fields}
-                deadline=next_deadline(task,current)
-                spec.update(deadline=deadline,status='inbox' if task.completed_manually or task.manual_previous_status=='inbox' else 'ready',
+                deadline=next_deadline(task,current) if task.recurrence!='project_changes' else None
+                spec.update(deadline=deadline,status='inbox' if task.execution_mode=='human' else 'ready',
                             parent_task=task.id,recurring_origin=task.recurring_origin or task.id,
                             recurrence_anchor_day=(task.recurrence_anchor_day or task.deadline.astimezone(ZoneInfo(task.task_timezone)).day) if task.recurrence=='monthly' else None,
-                            start_after=current if task.completed_manually else max(current,task.deadline),
+                            start_after=current if task.recurrence=='project_changes' else deadline,
                             idempotency_key='recurrence:'+task.id)
                 if not self.repo.get_setting('recurrence_created:'+task.id,False):
                     child=self.tasks.create(TaskCreate(**spec));self.repo.set_setting('recurrence_created:'+task.id,child.id)
-                    self.repo.event('recurrence_created',task.id,next_task=child.id,deadline=deadline.isoformat())
-            if task.status in ('done','cancelled'): continue
+                    self.repo.event('recurrence_created',task.id,next_task=child.id,deadline=deadline.isoformat() if deadline else None)
+            if task.status in ('done','failed','cancelled'): continue
             owner=task.telegram_owner_id or (next(iter(owners)) if len(owners)==1 else None)
             if owner not in owners: continue
             seconds=(task.deadline-current).total_seconds()

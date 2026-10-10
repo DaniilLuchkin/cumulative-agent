@@ -1,5 +1,17 @@
 # Cumulative Agent — рабочий MVP
 
+Кодовые задачи (`handler=coding`) по умолчанию завершаются цепочкой:
+**успешные тесты → коммит → обновление рабочей ветки → push → редеплой**.
+В настройках проекта (кнопка ⋯ рядом с его заголовком → «Настроить работу агента»)
+задайте Git remote и команду редеплоя.
+Нужны локальный путь проекта, чистая рабочая копия и права сервиса на её запись
+и запуск команды. Без GitHub-подключения (или remote) коммит и редеплой выполняются,
+а push сохраняется в очереди; после подключения отправка повторяется автоматически.
+Ошибки тестов/push/редеплоя не выдаются за успешное завершение. Повтор завершения
+сохранённой задачи использует тот же проверенный patch без повторного LLM-запроса.
+`automatic_delivery: false` возвращает режим ручного ревью и применения patch.
+Подробности и настройка: [PROJECT_WORKFLOWS.md](docs/PROJECT_WORKFLOWS.md).
+
 Пользовательские задачи имеют строгий приоритет; во время простоя выполняются
 ограниченные полезные локальные задания. Python 3.12, FastAPI, SQLite, OpenRouter,
 Telegram, без broker/Redis. Реализованы интерфейсы модулей, долговечная очередь,
@@ -87,7 +99,9 @@ curl -sS http://127.0.0.1:8000/api/tasks \
 `handler=coding` добавляет bounded workflow: разрешённые committed files, отдельный
 snapshot/worktree, patch, sandboxed configured tests, artifacts и human review.
 Доступ к коду и передача LLM включаются явно per-project. Model не получает shell.
-Merge/deployment выполняет оператор. Настройка и ограничения:
+При успешных тестах настроенное автоматическое завершение применяет коммит,
+делает push и редеплой; при `automatic_delivery: false` применение выполняет оператор.
+Настройка и ограничения:
 [PROJECT_WORKFLOWS.md](docs/PROJECT_WORKFLOWS.md).
 
 ## Подключить OpenRouter и Telegram
@@ -174,8 +188,9 @@ lease превращается в failed attempt с bounded backoff/retry.
 
 Memory retrieval ограничен scope/count/bytes. `share_with_llm` по умолчанию false.
 Все опасные предложения заблокированы; approval endpoint фиксирует рассмотрение,
-но не запускает удаление, merge, deployment, платёж или аккаунт. В MVP нет такого
-исполнителя. Main branch production-проектов не модифицируется.
+но не запускает удаление, произвольный merge/deployment, платёж или аккаунт.
+Отдельный executor `CodeDelivery` применяет только проверенные кодовые изменения
+и выполняет заранее настроенную владельцем команду редеплоя проекта.
 
 ## Проверки и deployment
 
@@ -197,3 +212,11 @@ Telegram credentials, сетевых/платных API запросов. Сце
 [ARCHITECTURE.md](ARCHITECTURE.md) фиксирует решения и safety boundaries;
 [ROADMAP.md](ROADMAP.md) отделяет MVP от следующих milestones;
 [API.md](docs/API.md) содержит endpoints и примеры управления.
+
+## UI/UX workflow
+
+`make ui-setup` устанавливает отдельное окружение Playwright/Chromium;
+`make ui-capture` запускает изолированное приложение и снимает desktop 1440×900
+и mobile 390×844. Затем обязателен просмотр PNG и визуальная критика.
+Команды и цикл исправлений: [UI workflow](docs/UI_WORKFLOW.md),
+[дизайн-система](docs/DESIGN_SYSTEM.md), [проектный Skill](skills/cumulative-ui-ux/SKILL.md).

@@ -1,0 +1,37 @@
+{
+  "targets": {
+    "NOEMA": {
+      "path": "/home/ubuntu/NOEMA", "owner": "ubuntu", "kind": "compose",
+      "compose_project": "noema", "compose_file": "docker-compose.yml", "services": ["app"],
+      "timeout_seconds": 1800, "health_timeout": 120
+    },
+    "stock-pipeline": {
+      "path": "/home/ubuntu/projects/stock-pipeline", "owner": "ubuntu", "kind": "compose",
+      "compose_project": "stock-pipeline", "compose_file": "compose.yaml", "services": ["web", "worker"],
+      "timeout_seconds": 1800, "health_timeout": 120, "health_url": "http://127.0.0.1:8910/api/health"
+    },
+    "Simple-cards": {
+      "path": "/opt/simple-cards/app", "owner": "ubuntu", "kind": "compose",
+      "compose_project": "simple-cards-prod", "compose_file": "docker-compose.prod.yml", "services": ["app"],
+      "timeout_seconds": 1800, "health_timeout": 180
+    },
+    "personal-ai-job-assistant": {
+      "path": "/home/ubuntu/projects/personal-ai-job-assistant", "owner": "ubuntu", "kind": "compose",
+      "compose_project": "personal-ai-job-assistant", "compose_file": "docker-compose.yml", "services": ["api"],
+      "tool_path": "/home/ubuntu/.nvm/versions/node/v24.20.0/bin:/usr/local/bin:/usr/bin:/bin",
+      "build_commands": [["/home/ubuntu/.nvm/versions/node/v24.20.0/bin/npm", "run", "build"]],
+      "timeout_seconds": 1800, "health_timeout": 120, "health_url": "http://127.0.0.1:8088/health"
+    },
+    "codex-webui": {
+      "path": "/home/ubuntu/codex-webui", "owner": "ubuntu", "kind": "systemd",
+      "unit": "codex-webui.service", "build_commands": [["/home/ubuntu/.bun/bin/bun", "run", "build"]],
+      "tool_path": "/home/ubuntu/.bun/bin:/home/ubuntu/.nvm/versions/node/v24.20.0/bin:/usr/local/bin:/usr/bin:/bin",
+      "timeout_seconds": 900, "health_timeout": 60, "health_url": "http://100.110.245.82:8899/api/auth/status"
+    },
+    "cumulative-agent": {
+      "path": "/home/ubuntu/cumulative-agent", "owner": "ubuntu", "kind": "cumulative",
+      "install_path": "/opt/cumulative-agent", "unit": "cumulative-agent.service",
+      "timeout_seconds": 900, "health_timeout": 60, "health_url": "http://127.0.0.1:8001/health"
+    }
+  }
+}

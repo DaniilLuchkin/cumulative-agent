@@ -125,13 +125,19 @@ symlinks, secrets, VCS, dependencies and huge files, never deletes files. Attach
 are metadata; no arbitrary filesystem serving. Retrieval only includes relevant
 explicitly `share_with_llm` memory, capped by count/bytes and project scope.
 
-MVP has no general shell, browser, destructive tools, deployments, account creation,
+MVP has no general shell, browser, destructive tools, arbitrary deployments, account creation,
 payments or outbound messaging agent. Dangerous proposed actions create a blocked
 task and approval record; approving a proposal does not execute it. Production
 workflow extension: committed read-only source -> isolated snapshot/worktree ->
 validated patch -> configured sandboxed tests -> review artifacts and proposal.
 `CodingWorkflow`, `TestSandbox`, `ResourceObserver`, local `Intake`, `Reminders`
-are separate modules. Production repositories cannot be written or merged by them.
+are separate modules. `CodeDelivery` completes successful coding workflows with a
+commit, fast-forward of the registered local branch, non-force push and configured
+deployment commands. It requires passing tests, a clean working tree and an unchanged
+source commit. Deployment commands are owner-configured argv, never model output.
+Delivery progress is durable in `code_deliveries`; saved checkpoints allow retries
+without a second model call. Missing GitHub credentials defer push while local
+deployment proceeds. `automatic_delivery: false` retains manual patch review.
 No scraping quotas, multiaccounting, free-tier abuse or automatic signup.
 
 ## Delivery boundary

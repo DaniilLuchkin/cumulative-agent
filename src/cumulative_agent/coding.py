@@ -10,6 +10,7 @@ import signal
 import shutil
 import subprocess
 import tarfile
+import tempfile
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
@@ -106,6 +107,40 @@ class CodingWorkflow:
         self.root = base / "artifacts"
         self.sandbox = sandbox or TestSandbox()
         self.should_yield = lambda task: False
+        self.integrations = None
+        self.delivery = None
+
+    def remote_checkout_path(self, task_id: str) -> Path:
+        return self.root / 'remote-sources' / task_id
+
+    def remote_checkout(self, task: Task, project: Project) -> Path:
+        from .project_catalog import github_url, git_meta
+        if not project.git_repo or not github_url(project.git_repo):
+            raise Blocked('Project has no valid GitHub repository')
+        path=self.remote_checkout_path(task.id)
+        if (path/'.git').is_dir():
+            if github_url(git_meta(str(path),'config','--get','remote.origin.url'))!=project.git_repo:
+                raise Blocked('Cached GitHub remote does not match the project')
+            return path
+        saved=self.integrations.secrets.get('github') if self.integrations else None
+        if not saved:raise Blocked('Connect GitHub before working with a remote project')
+        parent=path.parent;parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+        with tempfile.TemporaryDirectory(prefix='download-',dir=parent) as temporary:
+            temp=Path(temporary)
+            askpass=temp/'askpass.sh'
+            askpass.write_text('#!/bin/sh\ncase "$1" in *Username*) printf x-access-token;; *) printf %s "$CUMULATIVE_GITHUB_TOKEN";; esac\n')
+            askpass.chmod(0o700)
+            env={**clean_env(),'GIT_ASKPASS':str(askpass),'CUMULATIVE_GITHUB_TOKEN':saved['token']}
+            try:
+                result=subprocess.run(['git','-c','core.hooksPath=/dev/null','-c','credential.helper=',
+                                       '-c','http.followRedirects=false','clone','--quiet','--depth','1',
+                                       '--single-branch',project.git_repo,str(temp/'checkout')],
+                                      env=env,capture_output=True,timeout=120,check=False)
+            except (OSError,subprocess.TimeoutExpired):
+                raise Blocked('Не удалось загрузить GitHub-проект') from None
+            if result.returncode:raise Blocked('GitHub не разрешил загрузить репозиторий или он недоступен')
+            (temp/'checkout').rename(path)
+        return path
 
     def stage(self, run_id: str, name: str, status="done", **metadata):
         self.repo.execute("INSERT INTO run_stages(run_id,name,status,created_at,metadata) VALUES(?,?,?,?,?)",
@@ -121,8 +156,11 @@ class CodingWorkflow:
         required = {"worktree", "read_code"} | ({"code_patch"} if llm else {"run_tests"})
         if not project or not required <= set(project.allowed_actions):
             raise Blocked("Project has not allowed this coding workflow")
+        if not project.path:
+            project=project.model_copy(update={'path':str(self.remote_checkout(task,project))})
         root = Path(project.path).resolve(strict=True)
-        if not any(root == Path(p).resolve() or Path(p).resolve() in root.parents for p in self.settings.project_roots):
+        is_remote_cache = not self.projects.get(task.project).path and root == self.remote_checkout_path(task.id).resolve()
+        if not is_remote_cache and not any(root == Path(p).resolve() or Path(p).resolve() in root.parents for p in self.settings.project_roots):
             raise Blocked("Project root no longer allowed")
         if llm and not project.share_code_with_llm:
             raise Blocked("Project has not opted in to sharing selected code with LLM")
@@ -238,6 +276,8 @@ class CodingWorkflow:
         # Produce patch BEFORE tests; tests may modify their disposable worktree.
         git(tree, "add", "--all")
         patch = git(tree, "diff", "--cached", "--binary", limit=self.settings.limits.max_patch_bytes * 3)
+        if not patch:
+            changed = []
         patch_path = tree.parent / "changes.patch"; patch_path.write_bytes(patch)
         patch_id = self.artifact(task, run_id, "patch", patch_path, files=changed)
         checkpoint={'kind':'coding','tree':str(tree),'summary':summary[:4000],'changed':changed,'patch_id':patch_id,'model_run_id':run_id if completion else None}
@@ -249,7 +289,13 @@ class CodingWorkflow:
                           (task.id,json.dumps(checkpoint),now()))
 
     async def resume(self,task,run_id,checkpoint):
-        self.project(task,llm=task.handler=='coding')
+        if checkpoint.get('delivery_pending'):
+            # Publishing retries use the tested patch, without a new model call.
+            project=self.projects.get(task.project)
+            if not project or not {'read_code','worktree','code_patch'} <= set(project.allowed_actions):
+                raise Blocked('Project has not allowed this coding workflow')
+        else:
+            self.project(task,llm=task.handler=='coding')
         tree=Path(checkpoint['tree']).resolve()
         if self.root.resolve() not in tree.parents or not tree.is_dir():raise Blocked('Workflow checkpoint is unavailable')
         self.stage(run_id,'worktree','done',resumed=True)
@@ -285,17 +331,29 @@ class CodingWorkflow:
         if self.should_yield(task):
             self.stage(run_id,'review','yielded');raise BackgroundYield()
         # Commit precisely the pre-test staged patch; generated test files are not staged.
-        commit = None
+        automatic = task.handler == 'coding' and project.automatic_delivery and bool(changed)
+        delivery = None
+        if automatic:
+            if not passed:
+                raise Blocked('Тесты не пройдены: коммит, push и редеплой остановлены')
+            checkpoint['delivery_pending'] = True
+            self.save_checkpoint(task, checkpoint)
+            delivery = await self.delivery.deliver(task, run_id, checkpoint)
+        commit = delivery['commit'] if delivery else None
         commit_budget = min(task.max_steps, self.settings.limits.max_steps) >= 6 + len(tests) + 1
-        if changed and passed and commit_budget:
+        if changed and passed and commit_budget and not automatic and not checkpoint.get('snapshot_commit'):
             git(tree, "-c", "user.name=Cumulative Agent", "-c", "user.email=agent@localhost", "commit", "-m", "Proposed change for task " + task.id)
             commit = git(tree, "rev-parse", "HEAD").decode().strip()
+            checkpoint['snapshot_commit'] = commit
+            self.save_checkpoint(task, checkpoint)
+        elif not automatic:
+            commit = checkpoint.get('snapshot_commit')
         report = {"summary": summary[:4000], "changed_files": changed, "tests": tests, "tests_passed": passed,
-                  "patch_artifact": patch_id, "branch": git(tree,'rev-parse','--abbrev-ref','HEAD').decode().strip(), "commit": commit,
+                  "patch_artifact": patch_id, "branch": delivery['branch'] if delivery else git(tree,'rev-parse','--abbrev-ref','HEAD').decode().strip(), "commit": commit,
                   'model_run_id':checkpoint['model_run_id'],
-                  "review_required": bool(changed), "production_modified": False}
-        self.stage(run_id, "review", "pending" if changed else "done", tests_passed=passed)
-        if changed:
+                  "review_required": bool(changed) and not automatic, "production_modified": bool(delivery), "delivery": delivery}
+        self.stage(run_id, "review", "pending" if changed and not automatic else "done", tests_passed=passed)
+        if changed and not automatic:
             proposal = self.tasks.create(TaskCreate(title="Review patch: " + task.title[:450], description=f"Patch artifact: {patch_id}. Tests passed: {passed}. Apply/merge manually after review.",
                 status="inbox", type=task.type, project=task.project, parent_task=task.id, dependencies=[task.id],
                 proposal_action="merge", max_cost=0, required_capabilities=[], idempotency_key="review:" + patch_id))

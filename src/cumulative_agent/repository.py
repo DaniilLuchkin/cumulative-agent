@@ -55,14 +55,45 @@ CREATE TABLE IF NOT EXISTS attachments(
 CREATE TABLE IF NOT EXISTS approvals(
  id TEXT PRIMARY KEY,task_id TEXT REFERENCES tasks(id),action TEXT,status TEXT,
  created_at TEXT,decided_at TEXT);
+CREATE TABLE IF NOT EXISTS project_permissions(
+ approval_id TEXT PRIMARY KEY REFERENCES approvals(id),fingerprint TEXT NOT NULL,
+ expires_at REAL,run_id TEXT);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS task_messages(
+ id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES tasks(id),role TEXT NOT NULL,
+ content TEXT NOT NULL,created_at TEXT NOT NULL,reply_task_id TEXT REFERENCES tasks(id),
+ client_key TEXT UNIQUE,run_id TEXT UNIQUE);
+CREATE INDEX IF NOT EXISTS messages_task ON task_messages(task_id,created_at);
+CREATE TABLE IF NOT EXISTS assistant_messages(
+ id TEXT PRIMARY KEY,scope TEXT NOT NULL,role TEXT NOT NULL,content TEXT NOT NULL,
+ status TEXT NOT NULL,created_at TEXT NOT NULL,reply_to TEXT,
+ source TEXT NOT NULL DEFAULT 'web',provider TEXT,owner_id INTEGER,
+ client_key TEXT UNIQUE,telegram_sent INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS assistant_messages_scope ON assistant_messages(scope,created_at);
+CREATE INDEX IF NOT EXISTS assistant_messages_queue ON assistant_messages(status,created_at);
+CREATE TABLE IF NOT EXISTS assistant_usage(
+ message_id TEXT PRIMARY KEY REFERENCES assistant_messages(id),provider TEXT NOT NULL,
+ model TEXT NOT NULL,input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL,
+ cost REAL NOT NULL,created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS integration_secrets(id TEXT PRIMARY KEY,payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS run_stages(
  id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT REFERENCES task_runs(id),
  name TEXT,status TEXT,created_at TEXT,metadata TEXT);
 CREATE TABLE IF NOT EXISTS artifacts(
  id TEXT PRIMARY KEY,task_id TEXT REFERENCES tasks(id),run_id TEXT REFERENCES task_runs(id),
  kind TEXT,path TEXT,metadata TEXT,created_at TEXT);
+CREATE TABLE IF NOT EXISTS github_push_requests(
+ id TEXT PRIMARY KEY,task_id TEXT NOT NULL,project_id TEXT NOT NULL,
+ source_head TEXT NOT NULL,patch_hash TEXT NOT NULL,branch TEXT NOT NULL,
+ status TEXT NOT NULL,created_at TEXT NOT NULL,expires_at TEXT NOT NULL,
+ pushed_commit TEXT);
 CREATE TABLE IF NOT EXISTS workflow_checkpoints(task_id TEXT PRIMARY KEY,payload TEXT,updated_at TEXT);
+CREATE TABLE IF NOT EXISTS code_deliveries(
+ id TEXT PRIMARY KEY,task_id TEXT NOT NULL,project_id TEXT NOT NULL,
+ run_id TEXT NOT NULL,payload TEXT NOT NULL,updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS host_deploy_jobs(
+ id TEXT PRIMARY KEY,target TEXT NOT NULL,action TEXT NOT NULL,payload TEXT NOT NULL,
+ status TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,error TEXT);
 CREATE TABLE IF NOT EXISTS notifications(
  id TEXT PRIMARY KEY,task_id TEXT REFERENCES tasks(id),owner_id INTEGER,kind TEXT,
  payload TEXT,status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,
@@ -106,12 +137,18 @@ class Repository:
     @contextmanager
     def transaction(self):
         with self.lock:
-            self.conn.execute("BEGIN IMMEDIATE")
+            from uuid import uuid4
+            nested=self.conn.in_transaction
+            savepoint='nested_'+uuid4().hex
+            self.conn.execute('SAVEPOINT '+savepoint if nested else 'BEGIN IMMEDIATE')
             try:
                 yield self.conn
-                self.conn.execute("COMMIT")
+                self.conn.execute('RELEASE SAVEPOINT '+savepoint if nested else 'COMMIT')
             except BaseException:
-                self.conn.execute("ROLLBACK")
+                if nested:
+                    self.conn.execute('ROLLBACK TO SAVEPOINT '+savepoint)
+                    self.conn.execute('RELEASE SAVEPOINT '+savepoint)
+                else:self.conn.execute('ROLLBACK')
                 raise
 
     def all(self, sql: str, args=()) -> list[dict]:
@@ -157,7 +194,7 @@ class Repository:
     def task_page(self, *, status: str, kind: str, project: str | None, search: str, sort: str, due: str, day_start: datetime, day_end: datetime, limit: int, offset: int) -> dict:
         clauses, args = [], []
         if status == "active":
-            clauses.append("status NOT IN ('done','cancelled')")
+            clauses.append("status NOT IN ('done','cancelled','failed')")
         elif status != "all":
             clauses.append("status=?")
             args.append(status)
@@ -172,10 +209,10 @@ class Repository:
             args.extend(["%" + escaped + "%"] * 2)
         deadline = "julianday(json_extract(payload,'$.deadline'))"
         if due == "overdue":
-            clauses.extend(["status NOT IN ('done','cancelled')", f"{deadline}<julianday(?)"])
+            clauses.extend(["status NOT IN ('done','cancelled','failed')", f"{deadline}<julianday(?)"])
             args.append(datetime.now(timezone.utc).isoformat())
         elif due == "today":
-            clauses.extend(["status NOT IN ('done','cancelled')", f"{deadline}>=julianday(?)", f"{deadline}<julianday(?)"])
+            clauses.extend(["status NOT IN ('done','cancelled','failed')", f"{deadline}>=julianday(?)", f"{deadline}<julianday(?)"])
             args.extend([day_start.isoformat(), day_end.isoformat()])
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         order = {"priority": f"priority DESC,{deadline} IS NULL,{deadline},created_at,id",
@@ -183,7 +220,7 @@ class Repository:
                  "created": "created_at DESC,id", "updated": "updated_at DESC,id"}[sort]
         total = self.one("SELECT COUNT(*) n FROM tasks" + where, args)["n"]
         rows = self.all("SELECT * FROM tasks" + where + " ORDER BY " + order + " LIMIT ? OFFSET ?", (*args, limit, offset))
-        summary = self.one(f"SELECT COALESCE(SUM(type='user' AND status NOT IN ('done','cancelled')),0) active,COALESCE(SUM(type='user' AND status='done'),0) done,COALESCE(SUM(type!='user' AND status NOT IN ('done','cancelled')),0) background,COALESCE(SUM(type='user' AND status NOT IN ('done','cancelled') AND {deadline}<julianday(?)),0) overdue,COALESCE(SUM(type='user' AND status NOT IN ('done','cancelled') AND {deadline}>=julianday(?) AND {deadline}<julianday(?)),0) today FROM tasks", (datetime.now(timezone.utc).isoformat(), day_start.isoformat(), day_end.isoformat()))
+        summary = self.one(f"SELECT COALESCE(SUM(type='user' AND status NOT IN ('done','cancelled','failed')),0) active,COALESCE(SUM(type='user' AND status='done'),0) done,COALESCE(SUM(type!='user' AND status NOT IN ('done','cancelled','failed')),0) background,COALESCE(SUM(type='user' AND status NOT IN ('done','cancelled','failed') AND {deadline}<julianday(?)),0) overdue,COALESCE(SUM(type='user' AND status NOT IN ('done','cancelled','failed') AND {deadline}>=julianday(?) AND {deadline}<julianday(?)),0) today FROM tasks", (datetime.now(timezone.utc).isoformat(), day_start.isoformat(), day_end.isoformat()))
         return {"items": [self.decode_task(row) for row in rows], "total": total, "offset": offset, "limit": limit,
                 "next_offset": offset + limit if offset + limit < total else None, "summary": summary}
 

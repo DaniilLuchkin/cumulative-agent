@@ -36,8 +36,10 @@ Status: all six steps implemented and verified locally; live target acceptance p
 
 Acceptance uses fixture Git projects and mock providers. Production integration,
 live provider billing and target-server sandbox support remain
-separate operational checks. Main repositories remain read-only; merge/deploy stay
-operator actions. Existing database/API data are migrated additively.
+separate operational checks. Coding tasks now support automatic commit, push and
+redeploy after passing tests, using project-specific deployment settings. Missing
+GitHub credentials defer push. `automatic_delivery: false` retains operator review.
+Existing database/API data are migrated additively.
 
 Project health reports, metadata-only file index and TODO reports are initial local
 agents. Extend with opt-in tests/audit commands in sandbox, separate worktrees,

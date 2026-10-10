@@ -57,11 +57,27 @@ class ReminderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(children),1)
         child=self.s.repo.decode_task(children[0]);self.assertEqual(child.status,'inbox');self.assertGreater(child.deadline,current)
 
+    async def test_weekly_agent_task_waits_until_due_and_failure_does_not_end_series(self):
+        current=datetime.now(timezone.utc)
+        future=self.s.tasks.create(TaskCreate(title='Weekly resources',handler='system_report',required_capabilities=[],
+                                               deadline=current+timedelta(days=7),recurrence='weekly',max_attempts=1))
+        self.assertEqual(future.start_after,future.deadline)
+        self.assertIsNone(self.s.scheduler.next())
+        due=self.s.tasks.create(TaskCreate(title='Failed weekly search',handler='system_report',required_capabilities=[],
+                                            deadline=current-timedelta(days=7),recurrence='weekly',max_attempts=1))
+        run=self.s.worker.claim(self.s.scheduler.next())
+        self.s.worker.finish(run,None,'Synthetic failure',None,0)
+        self.s.reminders.tick(current)
+        row=self.s.repo.one("SELECT * FROM tasks WHERE json_extract(payload,'$.parent_task')=?",(due.id,))
+        child=self.s.repo.decode_task(row)
+        self.assertEqual(child.start_after,child.deadline)
+        self.assertGreater(child.deadline,current)
+
     async def test_telegram_confirmation_only_owner_and_idempotent(self):
         calls=[]
         async def call(method,payload):calls.append((method,payload));return True
         self.s.telegram.call=call
-        await self.s.telegram.handle({'update_id':44,'message':{'from':{'id':123},'chat':{'id':123,'type':'private'},'text':'Напомни завтра в 18:00'}})
+        await self.s.telegram.handle({'update_id':44,'message':{'from':{'id':123},'chat':{'id':123,'type':'private'},'text':'/task Напомни завтра в 18:00'}})
         self.assertEqual(len(self.s.repo.tasks()),0)
         query={'id':'callback','from':{'id':999},'message':{'chat':{'id':999,'type':'private'}},'data':'intake:44:confirm'}
         self.assertFalse(await self.s.telegram.handle_confirmation(query))

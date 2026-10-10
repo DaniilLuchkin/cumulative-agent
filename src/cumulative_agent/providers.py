@@ -14,9 +14,10 @@ class Provider(Protocol):
 
 class ProviderFailure(Exception):
     """Sanitized provider failure: never include response body or credentials."""
-    def __init__(self,message,retry_after=0):
+    def __init__(self,message,retry_after=0,model_unavailable=False):
         super().__init__(message)
         self.retry_after=retry_after
+        self.model_unavailable=model_unavailable
 
 
 def retry_delay(value):
@@ -31,19 +32,23 @@ class OpenRouter:
     def __init__(self, api_key: str, client: httpx.AsyncClient):
         self.api_key, self.client = api_key, client
 
-    async def complete(self, model: Model, prompt: str, output_limit: int, timeout: float) -> Completion:
+    async def complete(self, model: Model, prompt: str, output_limit: int, timeout: float, system_prompt: str = SYSTEM_PROMPT) -> Completion:
         try:
+            payload={"model": model.id, "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}],
+                     "max_tokens": output_limit,
+                     "provider": {"allow_fallbacks": False, "require_parameters": True,
+                                  "max_price": {"prompt": model.input_price, "completion": model.output_price}}}
+            if model.id=='openai/gpt-6-luna':payload['reasoning']={'effort':'low'}
+            else:payload['temperature']=0.2
             response = await self.client.post("https://openrouter.ai/api/v1/chat/completions",
                 headers={"Authorization": "Bearer " + self.api_key, "Content-Type": "application/json"},
-                json={"model": model.id, "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}],
-                      "max_tokens": output_limit, "temperature": 0.2,
-                      "provider": {"allow_fallbacks": False, "require_parameters": True,
-                                   "max_price": {"prompt": model.input_price, "completion": model.output_price}}},
+                json=payload,
                 timeout=timeout)
-        except httpx.HTTPError as exc:
-            raise ProviderFailure("OpenRouter transport failure (usage unknown)") from None
+        except httpx.HTTPError:
+            raise ProviderFailure("OpenRouter transport failure (usage unknown)",model_unavailable=True) from None
         if response.status_code != 200:
-            raise ProviderFailure(f"OpenRouter HTTP {response.status_code} (usage unknown)",retry_delay(response.headers.get('Retry-After')) if response.status_code in (429,503) else 0)
+            raise ProviderFailure(f"OpenRouter HTTP {response.status_code} (usage unknown)",retry_delay(response.headers.get('Retry-After')) if response.status_code in (429,503) else 0,
+                                  model_unavailable=response.status_code in (404,408,502,503,504))
         try:
             data = response.json()
             usage = data["usage"]
@@ -56,4 +61,4 @@ class OpenRouter:
                 raise ValueError("empty completion")
             return Completion(text=text, input_tokens=input_tokens, output_tokens=output_tokens, cost=cost)
         except (KeyError, TypeError, ValueError, IndexError):
-            raise ProviderFailure("OpenRouter returned invalid completion/usage (usage unknown)") from None
+            raise ProviderFailure("OpenRouter returned invalid completion/usage (usage unknown)",model_unavailable=True) from None

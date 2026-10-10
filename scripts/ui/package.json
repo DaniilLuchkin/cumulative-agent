@@ -1,0 +1,7 @@
+{
+  "name": "cumulative-agent-ui-checks",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Development-only accessibility checks for browser screenshots",
+  "dependencies": { "axe-core": "4.14.0" }
+}

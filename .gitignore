@@ -1,0 +1,6 @@
+.venv-ui/
+scripts/ui/node_modules/
+artifacts/
+__pycache__/
+*.py[cod]
+*.egg-info/

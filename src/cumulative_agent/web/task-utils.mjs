@@ -1,4 +1,4 @@
-export const statusLabels = {inbox:'Напоминание',ready:'В очереди',running:'В работе',blocked:'Ожидает',done:'Выполнена',failed:'Ошибка',cancelled:'Отменена'};
+export const statusLabels = {inbox:'Напоминание',ready:'В очереди',running:'В работе',blocked:'Ожидает',done:'Выполнена',failed:'Не удалось',cancelled:'Отменена'};
 export function priorityLabel(value) {
   return ({0:'Низкий',10:'Обычный',20:'Высокий',30:'Срочный'})[value] ?? `Приоритет ${value}`;
 }
@@ -33,5 +33,5 @@ export function deadlineLabel(value, now = new Date()) {
 }
 export function canComplete(task) { return !task.proposal_action && !['running','cancelled'].includes(task.status) && (task.status !== 'done' || task.completed_manually); }
 export function listQuery({view,search,project,sort,offset}, date = new Date()) {
-  return new URLSearchParams({...dayBounds(date),status:['done','cancelled'].includes(view) ? view : 'active',kind:view === 'background' ? 'background' : 'user',due:['today','overdue'].includes(view) ? view : 'all',search,project,sort,offset:String(offset),limit:'50'});
+  return new URLSearchParams({...dayBounds(date),status:['done','cancelled','failed'].includes(view) ? view : 'active',kind:view === 'background' ? 'background' : 'user',due:['today','overdue'].includes(view) ? view : 'all',search,project,sort,offset:String(offset),limit:'50'});
 }

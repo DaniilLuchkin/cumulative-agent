@@ -23,12 +23,27 @@ class Telegram:
         self.enabled = False
         self._timer = None
         self._poll_task = None
+        self._menu_task = None
         self.reminders = None
 
     def start(self):
         if self.settings.telegram_bot_token and (telegram_owner_ids(self.repo, self.settings) or self.settings.telegram_claim_first_user):
             self.enabled = True
+            if self.settings.telegram_webapp_url and telegram_owner_ids(self.repo, self.settings):
+                self._menu_task = asyncio.create_task(self.configure_menu())
             self._schedule(0)
+
+    async def configure_menu(self):
+        """Keep the owner's Telegram bot menu linked to the Web App after restarts."""
+        if not self.settings.telegram_webapp_url:
+            return
+        for owner in sorted(telegram_owner_ids(self.repo, self.settings)):
+            try:
+                await self.call('setChatMenuButton', {'chat_id': owner,
+                    'menu_button': {'type': 'web_app', 'text': 'Мои задачи',
+                                    'web_app': {'url': self.settings.telegram_webapp_url}}})
+            except RuntimeError:
+                self.repo.event('telegram_menu_setup_failed', owner_id=owner)
 
     def _schedule(self, delay: float):
         if self.enabled:
@@ -63,10 +78,10 @@ class Telegram:
             for update in updates:
                 await self.handle(update)
                 self.repo.set_setting("telegram_offset", int(update["update_id"]) + 1)
-            await self.notify_results()
+            if self.repo.get_setting('telegram_notifications',False):await self.notify_results()
             if self.reminders:
                 self.reminders.tick()
-                await self.reminders.deliver(self)
+                if self.repo.get_setting('telegram_notifications',False):await self.reminders.deliver(self)
         except asyncio.CancelledError:
             return
         except Exception as exc:
@@ -92,6 +107,8 @@ class Telegram:
         claimed = claim_telegram_owner(self.repo, self.settings, owner)
         if owner not in telegram_owner_ids(self.repo, self.settings):
             return False
+        if claimed and self.settings.telegram_webapp_url:
+            await self.configure_menu()
         command = text.split()[0].split("@")[0].lower()
         natural = {"покажи задачи":"/tasks", "список задач":"/tasks", "поставь агента на паузу":"/pause", "возобнови работу":"/resume", "покажи ресурсы":"/resources"}
         command = natural.get(text.lower(),command)
@@ -108,6 +125,19 @@ class Telegram:
                 self.repo.set_setting('timezone:'+str(owner),zone)
                 reply='Часовой пояс: '+zone
             except (IndexError,KeyError,ValueError): reply='Укажите часовой пояс, например /timezone Europe/Moscow'
+        elif command in ("/approve", "/reject"):
+            parts=text.split(maxsplit=1)
+            matches=self.repo.all("SELECT id FROM approvals WHERE id LIKE ? AND action='project_use' AND status='pending' LIMIT 2",((parts[1].strip() if len(parts)>1 else '')+'%',))
+            if len(parts)!=2 or len(matches)!=1 or not re.fullmatch(r'[a-f0-9-]{8,36}',parts[1].strip()):
+                reply='Укажите уникальный ID разрешения. /approvals — список.'
+            else:
+                try:
+                    self.tasks.decide_approval(matches[0]['id'],command=='/approve')
+                    reply='Разрешён один запуск. Следующий запуск потребует нового подтверждения.' if command=='/approve' else 'Работа с проектом отклонена.'
+                except ValueError as error:reply=str(error)
+        elif command == "/approvals":
+            items=self.repo.all("SELECT a.id,a.task_id,t.payload FROM approvals a JOIN tasks t ON t.id=a.task_id WHERE a.action='project_use' AND a.status='pending' ORDER BY a.rowid DESC LIMIT 20")
+            reply='\n\n'.join(a['id']+'\n'+json.loads(a['payload'])['title']+'\nПроект: '+str(json.loads(a['payload']).get('project'))+'\nДействие: '+str(json.loads(a['payload']).get('handler'))+'\nЗадача: '+a['task_id']+'\n'+str(json.loads(a['payload']).get('description',''))[:500]+'\nПроверьте полную задачу в /app перед подтверждением.\n/approve '+a['id'] for a in items) or 'Нет запросов разрешения.'
         elif command in ("/cancel", "/retry"):
             parts=text.split(maxsplit=1)
             matches=self.repo.all('SELECT id FROM tasks WHERE id LIKE ? LIMIT 2',((parts[1].strip() if len(parts)>1 else '')+'%',))
@@ -146,25 +176,37 @@ class Telegram:
             else:
                 reply = "Mini App готово, но публичный HTTPS-адрес ещё не настроен. Укажите TELEGRAM_WEBAPP_URL для сервиса."
         elif command in ("/start", "/help"):
-            reply = "Напишите задачу обычным языком: «Напомни завтра в 18:00, высокий приоритет». /app — список с дедлайнами и приоритетами. /tasks /status /resources /projects /background [on|off] /pause /resume /cancel ID /retry ID /timezone Europe/Moscow."
+            reply = "Обычное сообщение — общий чат Luna 6. Задачу создайте в Web App или командой /task <описание>. Доступны /tasks /status /resources /pause /resume /app /help."
             if self.settings.telegram_webapp_url:
                 markup = {"inline_keyboard": [[{"text": "Открыть мои задачи", "web_app": {"url": self.settings.telegram_webapp_url}}]]}
-        elif command.startswith("/"):
+        elif command.startswith("/") and command!='/task':
             reply = "Неизвестная команда. /help"
-        else:
-            zone=self.repo.get_setting('timezone:'+str(owner),self.settings.timezone)
-            spec,confirm,warning=parse_task(text,self.projects.list(),zone,owner,update['update_id'])
-            if confirm:
-                draft_id=str(update['update_id'])
-                self.repo.set_setting('intake:'+draft_id,{'owner':owner,'spec':spec.model_dump(mode='json')})
-                reply='Проверьте параметры перед созданием:\n'+describe(spec)+(('\n'+warning) if warning else '')+'\nДля исправления напишите задачу заново.'
-                markup={'inline_keyboard':[[{'text':'Создать с этими параметрами','callback_data':f'intake:{draft_id}:confirm'}, {'text':'Только напоминание','callback_data':f'intake:{draft_id}:reminder'}]]}
+        elif command == '/task':
+            task_text=text.partition(' ')[2].strip()
+            if not task_text:
+                reply='Укажите описание: /task <что сделать>'
             else:
-                task=self.tasks.create(spec);reply=f'Задача {task.id} добавлена.\n'+describe(spec)
+                zone=self.repo.get_setting('timezone:'+str(owner),self.settings.timezone)
+                spec,confirm,warning=parse_task(task_text,self.projects.list(),zone,owner,update['update_id'])
+                if confirm:
+                    draft_id=str(update['update_id'])
+                    self.repo.set_setting('intake:'+draft_id,{'owner':owner,'spec':spec.model_dump(mode='json')})
+                    reply='Проверьте параметры перед созданием:\n'+describe(spec)+(('\n'+warning) if warning else '')
+                    markup={'inline_keyboard':[[{'text':'Создать с этими параметрами','callback_data':f'intake:{draft_id}:confirm'}, {'text':'Только напоминание','callback_data':f'intake:{draft_id}:reminder'}]]}
+                else:
+                    task=self.tasks.create(spec);reply=f'Задача {task.id} добавлена.\n'+describe(spec)
+        else:
+            try:
+                self.assistant_chat.send(text,source='telegram',owner_id=owner,client_key='telegram:'+str(update['update_id']))
+                reply=None
+            except ValueError:
+                reply='Сообщение слишком длинное. Отправьте до 6000 символов.'
         # Task creation remains durable even if acknowledgement fails.
-        if claimed:
+        if claimed and reply:
             reply = f"Вы назначены владельцем бота. Ваш Telegram ID: {owner}. Привязка сохранена; другим пользователям доступ закрыт.\n\n" + reply
         try:
+            if reply is None:
+                return True
             if markup:
                 await self.send(owner, reply, markup)
             else:
@@ -210,3 +252,6 @@ class Telegram:
         if self._poll_task and not self._poll_task.done():
             self._poll_task.cancel()
             await asyncio.gather(self._poll_task, return_exceptions=True)
+        if self._menu_task and not self._menu_task.done():
+            self._menu_task.cancel()
+            await asyncio.gather(self._menu_task, return_exceptions=True)

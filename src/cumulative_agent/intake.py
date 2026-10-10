@@ -44,13 +44,17 @@ def parse_task(text, projects, timezone="UTC", owner=None, update_id=None, curre
         deadline=None;recurrence=None;warning="Дата или время не распознаны. Уточните их новым сообщением."
     hits = [p for p in projects if p.id.lower() in lowered]
     project = hits[0] if len(hits)==1 else None
-    coding = project and {"read_code","worktree","code_patch"} <= set(project.allowed_actions) and project.share_code_with_llm and re.search(r"проверь|исправь|баг|bug|fix|review", lowered)
-    spec = TaskCreate(title=text[:200], description=text[:40000], status="inbox" if reminder else "ready", priority=priority,
+    coding = project and {"read_code","worktree","code_patch"} <= set(project.allowed_actions) and project.share_code_with_llm and re.search(r"проверь|исправь|баг|bug|fix|review|напиши|перепиши|рефактор|добавь|реализуй|write|rewrite|refactor|implement", lowered)
+    heavy=bool(re.search(r"^(?:тяж[её]лая задача|сложная задача|heavy:)\s*[:—-]?",lowered))
+    spec = TaskCreate(complexity="complex" if heavy else "normal", title=text[:200], description=text[:40000], status="inbox" if reminder else "ready", priority=priority,
                       project=project.id if project else None, deadline=deadline, recurrence=recurrence,
                       recurrence_anchor_day=deadline.day if recurrence else None, task_timezone=timezone,
                       telegram_owner_id=owner, handler="coding" if coding else "llm", max_steps=8 if coding else 1,
                       max_tokens=8192 if coding else 4096, required_capabilities=["coding"] if coding else ["general"],
                       idempotency_key=f"telegram:{owner}:{update_id}" if update_id is not None else None)
+    if heavy:
+        spec.timeout_seconds=600
+        spec.max_tokens=8192
     return spec, needs_confirmation or bool(coding), warning
 
 

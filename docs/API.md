@@ -12,8 +12,9 @@ API keys не возвращаются. Max JSON body 256 KB.
 | GET | /api/auth/me | Verified auth method and Telegram owner ID |
 | GET | /api/task-list | Paginated filtered/sorted list with counts for Mini App |
 | GET | /api/tasks/{id} | Task, runs/results/decision metadata, attachments, subtasks |
-| PATCH | /api/tasks/{id} | title, description, priority, deadline, project, recurrence, task_timezone, notify_before_minutes, expected_updated_at |
+| PATCH | /api/tasks/{id} | title, description, priority, deadline, project, recurrence, task_timezone, notify_before_minutes, execution_mode, handler, preferred_model, complexity, expected_updated_at |
 | POST | /api/tasks/{id}/control | `action: block|ready|complete|reopen|cancel|retry`, reason |
+| GET/POST | /api/tasks/{id}/chat | History and task-specific discussion; `mode: revise` returns the same task to execution |
 | GET | /api/artifacts/{id} | Authenticated patch/report download |
 | PATCH | /api/tasks/{id}/priority | `priority: integer` |
 | POST | /api/tasks/{id}/attachments | `name, uri` metadata; no fetch or filesystem read |
@@ -61,6 +62,17 @@ attempts; global task cap further clamps it. Running/done tasks cannot be blocke
 or retried in place. Done task manually completed by the operator may be reopened
 to its previous status; automatically completed tasks cannot. Manual completion
 creates no agent run. `idempotency_key` prevents duplicate external intake.
+
+`execution_mode: human|ai` separates personal reminders from agent execution.
+Human tasks remain `inbox` and are excluded from the scheduler; UI-created tasks
+default to human. Switching execution mode and AI parameters through `PATCH`
+is allowed before completion/execution and updates the execution state atomically.
+Task and subtask modes are independent.
+
+`POST /api/tasks/{id}/chat` accepts `content`, `mode`, `heavy`, `client_key`.
+`mode: revise` appends a correction, preserves prior results and the task ID,
+and returns it to `inbox` (human) or `ready` (AI). An active run cannot be revised.
+The existing `reopen` control remains limited to manual completion.
 
 `PATCH` accepts explicit `deadline: null` to clear the date. Deadlines must include
 timezone; omitted fields remain unchanged. Title/description/project cannot change

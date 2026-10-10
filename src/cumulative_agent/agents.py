@@ -61,7 +61,7 @@ class LocalAgents:
         if task.handler not in ("file_index", "todo_scan"):
             raise Blocked("Unknown local agent")
         project = self.projects.get(task.project) if task.project else None
-        if not project or task.handler not in project.allowed_actions:
+        if not project or not project.path or task.handler not in project.allowed_actions:
             raise Blocked("Local action not allowed for project")
         root = Path(project.path).resolve(strict=True)
         allowed_roots = [Path(p).resolve() for p in self.settings.project_roots]

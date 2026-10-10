@@ -275,6 +275,14 @@ class DomainTests(unittest.IsolatedAsyncioTestCase):
             await self.execute_next()
         self.assertEqual(self.s.planner.inspect(), 0)
 
+    async def test_planner_can_schedule_resource_research_with_existing_model(self):
+        self.s.settings.limits.max_background_backlog=4
+        created=self.s.planner.inspect()
+        self.assertGreaterEqual(created,3)
+        research=[task for task in self.s.repo.tasks() if task.type=='research']
+        self.assertEqual(len(research),1)
+        self.assertIn('Текущий фокус:',research[0].description)
+
     async def test_memory_is_scoped_opt_in_and_bounded(self):
         task = self.task()
         self.s.memory.add("global", None, "private secret", [], False)
@@ -312,7 +320,7 @@ class DomainTests(unittest.IsolatedAsyncioTestCase):
             sent.append((chat, text))
         self.s.telegram.send = send
         def update(owner, kind="private"):
-            return {"update_id": 99, "message": {"from": {"id": owner}, "chat": {"id": owner, "type": kind}, "text": "Проверь проект priority=10"}}
+            return {"update_id": 99, "message": {"from": {"id": owner}, "chat": {"id": owner, "type": kind}, "text": "/task Проверь проект priority=10"}}
         self.assertFalse(await self.s.telegram.handle(update(999)))
         self.assertFalse(await self.s.telegram.handle(update(123, "group")))
         await self.s.telegram.handle(update(123))

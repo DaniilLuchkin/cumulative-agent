@@ -54,7 +54,7 @@ class CodingTests(unittest.IsolatedAsyncioTestCase):
         self.model = CodeModel([{"path":"calc.py","content":"def add(a, b):\n    return a + b\n"}])
         cfg = settings(str(self.root/'agent.sqlite3'),project_roots=[str(self.root)])
         self.service = Service(cfg,providers={"mock":self.model})
-        self.service.projects.register(Project(id='demo',path=str(self.project),allowed_actions=['read_code','worktree','code_patch','run_tests'],
+        self.service.projects.register(Project(id='demo',path=str(self.project),automatic_delivery=False,allowed_actions=['read_code','worktree','code_patch','run_tests'],
             share_code_with_llm=True,context_paths=['calc.py'],editable_paths=['calc.py'],test_commands=[['python3','-m','unittest']]))
         self.service.coding.sandbox = PassingSandbox()
 

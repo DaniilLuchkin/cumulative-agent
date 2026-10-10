@@ -1,0 +1,4 @@
+interface:
+  display_name: "Cumulative UI/UX"
+  short_description: "Визуальная проверка UI и единые стили проекта"
+  default_prompt: "Используй $cumulative-ui-ux для изменения интерфейса с проверкой desktop и mobile скриншотов."

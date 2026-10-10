@@ -1,0 +1,10 @@
+[Unit]
+Description=Deploy tested Cumulative Agent project commits
+After=docker.service cumulative-agent.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/cumulative-agent/host_deploy_worker.py
+TimeoutStartSec=3600
+PrivateTmp=yes
+UMask=0077

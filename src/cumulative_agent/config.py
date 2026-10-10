@@ -46,6 +46,8 @@ class Settings(BaseModel):
     models: list[Model] = Field(default_factory=list)
     providers: dict[str, ProviderResource] = Field(default_factory=dict)
     project_roots: list[str] = Field(default_factory=list)
+    project_confirmation_required: bool = False
+    owned_project_paths: list[str] = Field(default_factory=list)
     test_runtime_roots: list[str] = Field(default_factory=list)
     api_token: str = Field(default="", exclude=True)
     openrouter_api_key: str = Field(default="", exclude=True)
@@ -57,6 +59,11 @@ class Settings(BaseModel):
     timezone: str = "UTC"
     resource_sync_seconds: int = Field(default=3600, ge=60, le=86400)
     resource_auto_sync: bool = False
+    openrouter_daily_ranking: bool = False
+    codex_home: str = ""
+    codex_command: str = "/usr/local/bin/codex"
+    codex_allocation_percent: float = Field(default=20, ge=0, le=100)
+    codex_reserve_percent: float = Field(default=1, ge=0.1, le=20)
 
     @field_validator("timezone")
     @classmethod

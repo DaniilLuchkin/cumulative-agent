@@ -6,6 +6,7 @@ from .repository import Repository
 from .resources import ResourceManager
 from .routing import Router, build_prompt, expiry_bonus
 from .tasks import Memory, ProjectRegistry
+from .project_catalog import commits_since
 
 
 @dataclass
@@ -21,6 +22,7 @@ class Scheduler:
     def __init__(self, repo: Repository, resources: ResourceManager, router: Router, memory: Memory, projects: ProjectRegistry):
         self.repo, self.resources, self.router, self.memory, self.projects = repo, resources, router, memory, projects
         self.coding = None
+        self.project_permissions = None
 
     def score(self, task: Task, decision: Decision | None) -> float:
         current = datetime.now(timezone.utc)
@@ -40,8 +42,14 @@ class Scheduler:
         candidates = []
         for row in rows:
             task = self.repo.decode_task(row)
+            if task.execution_mode=='human':continue
             if task.start_after and task.start_after > datetime.now(timezone.utc):
                 continue
+            if task.recurrence == 'project_changes' and not task.run_next_requested_at:
+                project=self.projects.get(task.project) if task.project else None
+                changes=(commits_since(project.path,task.recurrence_anchor_sha) if project.path else self.repo.get_setting('github_change_count:'+task.id)) if project and task.recurrence_anchor_sha else None
+                if changes is None or changes < task.recurrence_every_changes:
+                    continue
             if task.type != "user" and not self.repo.get_setting("background_enabled", True):
                 continue
             if task.id in excluded:
@@ -51,13 +59,17 @@ class Scheduler:
                 self._wait(task, "dependencies")
                 continue
             try:
+                if self.project_permissions:
+                    self.project_permissions.check(task)
                 prepared = None
                 if task.handler == "coding":
                     checkpoint=self.repo.one('SELECT payload FROM workflow_checkpoints WHERE task_id=?',(task.id,))
                     if checkpoint:
                         import json
-                        self.coding.project(task)
-                        prepared={'checkpoint':json.loads(checkpoint['payload'])};prompt='';decision=None
+                        payload=json.loads(checkpoint['payload'])
+                        if not payload.get('delivery_pending'):
+                            self.coding.project(task)
+                        prepared={'checkpoint':payload};prompt='';decision=None
                     else:
                         prompt, prepared = self.coding.prepare(task)
                         decision = self.router.choose(task, prompt)
@@ -79,7 +91,7 @@ class Scheduler:
                 self._wait(task, str(exc))
         users = [c for c in candidates if c.task.type == "user"]
         pool = users or candidates
-        return max(pool, key=lambda c: (c.score, c.task.created_at, c.task.id)) if pool else None
+        return max(pool, key=lambda c: (bool(c.task.run_next_requested_at), c.task.run_next_requested_at or "", c.score, c.task.created_at, c.task.id)) if pool else None
 
     def _wait(self, task: Task, reason: str):
         text = "wait:" + reason

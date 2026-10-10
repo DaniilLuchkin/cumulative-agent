@@ -7,7 +7,7 @@ name = "cumulative-agent"
 version = "0.1.0"
 description = "Bounded task-first autonomous maintenance service"
 requires-python = ">=3.12"
-dependencies = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1", "httpx>=0.27,<1", "pydantic>=2.8,<3", "PyYAML>=6,<7"]
+dependencies = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1", "httpx>=0.27,<1", "pydantic>=2.8,<3", "PyYAML>=6,<7", "cryptography>=44,<50"]
 
 [project.scripts]
 cumulative-agent = "cumulative_agent.cli:main"

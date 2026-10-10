@@ -117,6 +117,12 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("X-Frame-Options", shell.headers)
         self.assertIn("https://web.telegram.org", shell.headers["Content-Security-Policy"])
         self.assertEqual((await self.client.get("/app/assets/app.js")).status_code, 200)
+        token_response = await self.client.get("/app/assets/design-tokens.css")
+        self.assertEqual(token_response.status_code, 200)
+        self.assertIn("text/css", token_response.headers["content-type"])
+        self.assertIn("--font-reminder", token_response.text)
+        self.assertEqual((await self.client.get("/app/assets/settings-page.mjs")).status_code, 200)
+        self.assertEqual((await self.client.get("/app/assets/projects-page.mjs")).status_code, 200)
         api = await self.client.get("/api/task-list", headers=self.headers)
         self.assertEqual(api.headers["X-Frame-Options"], "DENY")
         self.assertNotIn(BOT_TOKEN, shell.text)
@@ -187,6 +193,16 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/api/task-list", params={"search": "ПРОФИЛЬ 100%"}, headers=self.headers)
         self.assertEqual(response.json()["total"], 1)
 
+    async def test_failed_tasks_have_their_own_list_and_do_not_clutter_active(self):
+        waiting=await self.create(title='Waiting')
+        failed=await self.create(title='Failed')
+        self.service.repo.execute("UPDATE tasks SET status='failed' WHERE id=?",(failed['id'],))
+        active=(await self.client.get('/api/task-list',headers=self.headers)).json()
+        self.assertEqual([task['id'] for task in active['items']],[waiting['id']])
+        self.assertEqual(active['summary']['active'],1)
+        failures=(await self.client.get('/api/task-list?status=failed',headers=self.headers)).json()
+        self.assertEqual([task['id'] for task in failures['items']],[failed['id']])
+
     async def test_today_uses_client_timezone_and_filters_completed_background(self):
         start = "2026-10-02T00:00:00+03:00"
         end = "2026-10-03T00:00:00+03:00"
@@ -216,6 +232,23 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         update["message"]["from"]["id"] = 999
         self.assertFalse(await self.service.telegram.handle(update))
         self.assertEqual(len(calls), 2)
+
+    async def test_bot_menu_is_installed_for_owner_on_start_without_chat_command(self):
+        self.settings.telegram_webapp_url = 'https://example.com/app'
+        calls = []
+        async def call(method, payload):
+            calls.append((method, payload))
+            return []
+        self.service.telegram.call = call
+        self.service.telegram.start()
+        try:
+            await self.service.telegram._menu_task
+            self.assertIn(('setChatMenuButton', {'chat_id': 123,
+                'menu_button': {'type': 'web_app', 'text': 'Мои задачи',
+                                'web_app': {'url': 'https://example.com/app'}}}), calls)
+            self.assertFalse(any(method == 'sendMessage' for method, _ in calls))
+        finally:
+            await self.service.telegram.stop()
 
     async def test_resources_protected_and_report_unknowns_without_secrets(self):
         self.assertEqual((await self.client.get('/api/resources')).status_code, 401)

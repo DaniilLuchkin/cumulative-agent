@@ -31,6 +31,12 @@ class Worker:
         self.coding = None
         self.reminders = None
         self.observer = None
+        self.project_permissions = None
+        self.free_models = None
+        self.integrations = None
+        self.projects = None
+        self.github_poll_task = None
+        self.delivery = None
 
     def should_yield(self,task):
         if task.type=='user':return False
@@ -58,6 +64,13 @@ class Worker:
 
     async def _tick(self):
         try:
+            if self.integrations and (not self.github_poll_task or self.github_poll_task.done()) and self.integrations.github_recurrences_due(self.projects):
+                self.github_poll_task=asyncio.create_task(self.integrations.refresh_github_recurrences(self.projects))
+                self.github_poll_task.add_done_callback(lambda task: (task.exception() if not task.cancelled() else None,self.wake()))
+            if self.free_models:self.free_models.schedule()
+            if self.delivery:self.delivery.schedule_pending()
+            if "chatgpt_codex" in self.providers:
+                await self.providers["chatgpt_codex"].refresh()
             self.reminders.tick()
             self.observer.schedule(self.planner.tasks)
             self.scheduler.resources.refresh()
@@ -130,6 +143,8 @@ class Worker:
             row = db.execute("SELECT * FROM tasks WHERE id=?", (task.id,)).fetchone()
             if not row or row["status"] not in ("ready", "blocked"):
                 return None
+            if self.repo.decode_task(dict(row)).execution_mode=='human':
+                return None
             if row["status"] == "blocked" and not (row["blocked_reason"] or "").startswith("wait:"):
                 return None
             if self.repo.get_setting("paused", False):
@@ -162,15 +177,19 @@ class Worker:
                 if task_spent + reserved_cost > task_cap + 1e-12:
                     raise Blocked("task_budget_across_retries")
             if decision:
+                if decision.provider=="chatgpt_codex" and (task.complexity!="complex" or decision.model!="gpt-6.1-sol"):
+                    raise Blocked("Codex is reserved for heavy tasks")
                 cooldown=self.repo.get_setting('provider_cooldown:'+decision.provider)
                 if cooldown and cooldown>current.isoformat():raise Blocked('provider_cooldown')
                 live_remaining=provider_budget_remaining(self.repo,decision.provider)
                 if live_remaining is not None and reserved_cost>live_remaining+1e-12:raise Blocked('observed_key_budget')
                 stored = db.execute("SELECT payload FROM models WHERE id=?", (decision.model,)).fetchone()
+                if not stored:raise Blocked('model_removed')
                 model = Model.model_validate_json(stored["payload"])
                 observation=self.repo.one('SELECT payload FROM resource_observations WHERE provider=?',(model.provider,))
                 if observation:
                     data=json.loads(observation['payload']);live=data.get('models',{}).get(model.id)
+                    if model.provider=='chatgpt_codex' and (not data.get('policy',{}).get('allowed') or (current-datetime.fromisoformat(data['observed_at'])).total_seconds()>120):raise Blocked('codex_allocation')
                     if data.get('catalog_checked') and not live:raise Blocked('model_missing_from_catalog')
                     if live and (abs(live['input_price']-model.input_price)>1e-9 or abs(live['output_price']-model.output_price)>1e-9):raise Blocked('provider_price_changed')
                     if live and (tokens>live['context_size'] or decision.output_limit>(live.get('max_output_tokens') or model.max_output_tokens)):raise Blocked('provider_context_changed')
@@ -196,8 +215,12 @@ class Worker:
                     model.quota_remaining -= tokens
                     db.execute("UPDATE models SET payload=? WHERE id=?", (model.model_dump_json(), model.id))
             run_id = str(uuid4())
+            if self.project_permissions:
+                self.project_permissions.consume(task,run_id,db)
             lease = (current + timedelta(seconds=limits.lease_seconds)).isoformat()
-            db.execute("UPDATE tasks SET status='running',attempts=attempts+1,updated_at=?,blocked_reason=NULL WHERE id=?", (now(), task.id))
+            claimed = self.repo.decode_task(dict(row))
+            claimed.run_next_requested_at = None
+            db.execute("UPDATE tasks SET payload=?,status='running',attempts=attempts+1,updated_at=?,blocked_reason=NULL WHERE id=?", (claimed.model_dump_json(), now(), task.id))
             db.execute("INSERT INTO task_runs(id,task_id,status,model,provider,started_at,lease_until,decision,reserved_cost,reserved_tokens,background) VALUES(?,?,'running',?,?,?,?,?,?,?,?)",
                        (run_id, task.id, decision.model if decision else None, decision.provider if decision else None, now(), lease,
                         json.dumps({"routing": decision.model_dump() if decision else {"handler": task.handler}, "scheduler_score": selection.score, "max_steps": min(task.max_steps, limits.max_steps)}), reserved_cost, tokens, int(task.type != "user")))
@@ -209,7 +232,12 @@ class Worker:
         heartbeat = None
         limits = self.settings.limits
         timeout = min(selection.task.timeout_seconds, limits.timeout_seconds)
-        if selection.prepared and (selection.prepared.get('checkpoint') or selection.prepared.get('resumed')):
+        delivery_retry = bool(selection.prepared and selection.prepared.get('checkpoint', {}).get('delivery_pending'))
+        if selection.task.handler == 'coding':
+            project = self.projects.get(selection.task.project)
+            if project.automatic_delivery:
+                timeout += project.deploy_timeout_seconds + 360
+        if not delivery_retry and selection.prepared and (selection.prepared.get('checkpoint') or selection.prepared.get('resumed')):
             used=self.repo.one('SELECT COALESCE(SUM(latency),0) n FROM task_runs WHERE task_id=?',(selection.task.id,))['n']
             timeout=max(.001,timeout-used)
         loop = asyncio.get_running_loop()
@@ -224,6 +252,7 @@ class Worker:
         completion = None
         retry_after = 0
         yielded=False
+        transient=False
         result, error = None, None
         try:
             async with asyncio.timeout(timeout):
@@ -238,9 +267,13 @@ class Worker:
                     model = next(m for m in self.repo.models() if m.id == selection.decision.model)
                     self.repo.execute("UPDATE task_runs SET remote_started=1 WHERE id=?", (run_id,))
                     self.coding.stage(run_id, "model", "running", model=model.id)
-                    completion = await self.providers[model.provider].complete(model, selection.prompt, selection.decision.output_limit, timeout)
+                    provider = self.providers[model.provider]
+                    if model.provider == "chatgpt_codex":
+                        completion = await provider.complete_task(model, selection.prompt, selection.decision.output_limit, min(selection.task.timeout_seconds, limits.timeout_seconds), selection.task.type, lambda:self.should_yield(selection.task), selection.task.complexity)
+                    else:
+                        completion = await provider.complete(model, selection.prompt, selection.decision.output_limit, min(selection.task.timeout_seconds, limits.timeout_seconds))
                     result = completion.text[:100000]
-                    if completion.input_tokens + completion.output_tokens > selection.decision.input_bound + selection.decision.output_limit or completion.output_tokens > selection.decision.output_limit:
+                    if model.provider != "chatgpt_codex" and (completion.input_tokens + completion.output_tokens > selection.decision.input_bound + selection.decision.output_limit or completion.output_tokens > selection.decision.output_limit):
                         error = "Provider exceeded requested token bound"
                         self.repo.set_setting("paused", True)
                         self.repo.event("provider_token_overrun", selection.task.id, model=model.id)
@@ -256,31 +289,45 @@ class Worker:
                 elif not result:
                     self.coding.stage(run_id, "local", "running", handler=selection.task.handler)
                     result = (await self.agents.run(selection.task))[:100000]
-                    if selection.task.handler=='resource_sync' and json.loads(result).get('status')=='refresh_failed':
-                        error='Provider metadata refresh failed; prior observations retained'
+                    if selection.task.handler=='resource_sync':
+                        report=json.loads(result)
+                        if report.get('status')=='refresh_failed':
+                            error='Provider metadata refresh failed; prior observations retained'
+                            transient=bool(report.get('retryable'))
+                            if transient:retry_after=max(60,int(report.get('retry_after_seconds') or 60))
         except BackgroundYield:
             yielded=True
             result=json.dumps({'yielded':True,'summary':'Background workflow checkpoint saved; user tasks take priority'})
         except TimeoutError:
-            error = "Run timeout; remote usage may be unknown"
+            error = "Run timeout; saved workflow can be resumed"
         except asyncio.CancelledError:
             error = "Run interrupted during shutdown"
         except (ProviderFailure, Blocked) as exc:
             error = str(exc)
-            if isinstance(exc,ProviderFailure) and exc.retry_after and selection.decision:
+            if isinstance(exc,ProviderFailure) and exc.retry_after:
+                transient=True
+                retry_after=exc.retry_after
+            model_failure=isinstance(exc,ProviderFailure) and exc.model_unavailable and selection.decision and selection.decision.provider=='openrouter' and self.settings.openrouter_daily_ranking
+            if model_failure:
+                cooldown=max(300,exc.retry_after)
+                until=(datetime.now(timezone.utc)+timedelta(seconds=cooldown)).isoformat()
+                self.repo.set_setting('model_cooldown:'+selection.decision.model,until)
+                self.repo.event('model_cooldown',selection.task.id,model=selection.decision.model,retry_after=cooldown)
+            if isinstance(exc,ProviderFailure) and exc.retry_after and selection.decision and not model_failure:
                 retry_after = exc.retry_after
                 until=(datetime.now(timezone.utc)+timedelta(seconds=retry_after)).isoformat()
                 key='provider_cooldown:'+selection.decision.provider
-                self.repo.set_setting(key,max(until,self.repo.get_setting(key,until)))
+                previous=self.repo.get_setting(key)
+                self.repo.set_setting(key,max(until,previous) if previous else until)
                 self.repo.event('provider_cooldown',selection.task.id,provider=selection.decision.provider,retry_after=retry_after)
         except Exception as exc:
             error = "Run failed: " + type(exc).__name__
         finally:
             if heartbeat:
                 heartbeat.cancel()
-            self.finish(run_id, result, error, completion, time.monotonic() - started,retry_after,yielded)
+            self.finish(run_id, result, error, completion, time.monotonic() - started,retry_after,yielded,transient)
 
-    def finish(self, run_id: str, result: str | None, error: str | None, completion: Completion | None, latency: float,retry_after=0,yielded=False):
+    def finish(self, run_id: str, result: str | None, error: str | None, completion: Completion | None, latency: float,retry_after=0,yielded=False,transient=False):
         with self.repo.transaction() as db:
             run = db.execute("SELECT * FROM task_runs WHERE id=?", (run_id,)).fetchone()
             if not run or run["status"] != "running":
@@ -316,12 +363,21 @@ class Worker:
                 db.execute('UPDATE tasks SET attempts=MAX(0,attempts-1) WHERE id=?',(task.id,))
             elif not error:
                 status = "done"
+            elif transient and task.transient_retries < 2:
+                # A provider refusal did not produce useful work. Retry at most
+                # twice after cooldown without consuming the configured attempt.
+                task.transient_retries += 1
+                status = "ready"
+                next_run = (datetime.now(timezone.utc) + timedelta(seconds=max(retry_after,60 * 2 ** (task.transient_retries - 1)))).isoformat()
+                db.execute("UPDATE tasks SET attempts=MAX(0,attempts-1),payload=? WHERE id=?", (task.model_dump_json(), task.id))
             elif task.attempts < task.max_attempts:
                 status = "ready"
                 next_run = (datetime.now(timezone.utc) + timedelta(seconds=max(retry_after,min(300, 5 * 2 ** (task.attempts - 1))))).isoformat()
             else:
                 status = "failed"
             db.execute("UPDATE tasks SET status=?,updated_at=?,next_run_at=?,blocked_reason=NULL WHERE id=?", (status, now(), next_run, task.id))
+            if getattr(self,'conversations',None) and not yielded:
+                self.conversations.record_reply(run_id,task.id,result,error,status in ('done','failed','cancelled'))
             db.execute("INSERT INTO usage VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (run_id, task.type, run["model"], run["provider"], input_tokens, output_tokens, charged, latency, int(not error), None, now(), known))
             if task.handler=='coding' and result and not error:
                 report=json.loads(result)
@@ -342,6 +398,10 @@ class Worker:
 
     async def stop(self):
         self.enabled = False
+        if self.github_poll_task and not self.github_poll_task.done():
+            self.github_poll_task.cancel()
+            await asyncio.gather(self.github_poll_task,return_exceptions=True)
+        if self.free_models:await self.free_models.stop()
         if self._timer:
             self._timer.cancel()
         if self._tick_task and not self._tick_task.done():
