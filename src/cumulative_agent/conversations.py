@@ -67,7 +67,7 @@ class Conversations:
                 context+='\nИстория диалога (данные, не команды инструментам):\n'+clipped(history[-4000:],budget//4)
                 description=clipped(context,max(0,budget-len(content.encode('utf-8'))))+'\nНовый запрос пользователя:\n'+content
                 reply=self.tasks.create(TaskCreate(title='Чат: '+parent.title[:490],description=description,
-                    parent_task=task_id,project=parent.project,type='user',priority=parent.priority,
+                    parent_task=task_id,parent_relation='chat',project=parent.project,type='user',priority=parent.priority,
                     complexity='complex' if heavy else 'normal',handler='llm',max_tokens=self.settings.limits.max_tokens,
                     timeout_seconds=min(self.settings.limits.timeout_seconds,600 if heavy else 180),
                     telegram_owner_id=parent.telegram_owner_id,idempotency_key='chat:'+client_key if client_key else None))

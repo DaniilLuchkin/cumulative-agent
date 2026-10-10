@@ -10,6 +10,17 @@ from pathlib import Path
 
 from .domain import Model, Task, now
 
+# Legacy payloads lack a relationship kind. Chat requests also identify replies
+# without an idempotency key; do not turn those replies into outline children.
+TASK_RELATION_SQL = """COALESCE(json_extract(t.payload,'$.parent_relation'), CASE
+ WHEN json_extract(t.payload,'$.parent_task') IS NULL THEN NULL
+ WHEN json_extract(t.payload,'$.recurring_origin') IS NOT NULL THEN 'recurrence'
+ WHEN COALESCE(t.idempotency_key,'') LIKE 'explicit-retry:%' THEN 'retry'
+ WHEN COALESCE(t.idempotency_key,'') LIKE 'chat:%'
+   OR EXISTS(SELECT 1 FROM task_messages m WHERE m.reply_task_id=t.id AND m.task_id!=t.id) THEN 'chat'
+ WHEN json_extract(t.payload,'$.proposal_action') IS NOT NULL THEN 'review'
+ ELSE 'subtask' END)"""
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version(version INTEGER PRIMARY KEY);
@@ -173,12 +184,20 @@ class Repository:
     def event(self, kind: str, task_id: str | None = None, **metadata):
         self.execute("INSERT INTO system_events(created_at,kind,task_id,metadata) VALUES(?,?,?,?)", (now(), kind, task_id, json.dumps(metadata)))
 
-    @staticmethod
-    def decode_task(row: dict) -> Task:
+    def decode_task(self, row: dict) -> Task:
         data = json.loads(row["payload"])
         for k in ("id", "status", "created_at", "updated_at", "attempts", "blocked_reason", "next_run_at"):
             data[k] = row[k]
+        if 'parent_relation' in row:
+            data['parent_relation']=row['parent_relation']
+        elif data.get('parent_task') and not data.get('parent_relation'):
+            relation=self.one(f'SELECT {TASK_RELATION_SQL} parent_relation FROM tasks t WHERE t.id=?',(data['id'],))
+            if relation:data['parent_relation']=relation['parent_relation']
         return Task.model_validate(data)
+
+    def child_tasks(self, task_id: str) -> list[Task]:
+        rows=self.all(f"SELECT t.*, {TASK_RELATION_SQL} parent_relation FROM tasks t WHERE json_extract(t.payload,'$.parent_task')=? ORDER BY t.priority DESC,t.created_at,t.id",(task_id,))
+        return [self.decode_task(row) for row in rows]
 
     def task(self, task_id: str) -> Task | None:
         row = self.one("SELECT * FROM tasks WHERE id=?", (task_id,))
@@ -191,7 +210,7 @@ class Repository:
     def models(self) -> list[Model]:
         return [Model.model_validate_json(r["payload"]) for r in self.all("SELECT payload FROM models ORDER BY id")]
 
-    def task_page(self, *, status: str, kind: str, project: str | None, search: str, sort: str, due: str, day_start: datetime, day_end: datetime, limit: int, offset: int) -> dict:
+    def task_page(self, *, status: str, kind: str, project: str | None, search: str, sort: str, due: str, day_start: datetime, day_end: datetime, limit: int, offset: int, hierarchical: bool = False) -> dict:
         clauses, args = [], []
         if status == "active":
             clauses.append("status NOT IN ('done','cancelled','failed')")
@@ -218,11 +237,39 @@ class Repository:
         order = {"priority": f"priority DESC,{deadline} IS NULL,{deadline},created_at,id",
                  "deadline": f"{deadline} IS NULL,{deadline},priority DESC,created_at,id",
                  "created": "created_at DESC,id", "updated": "updated_at DESC,id"}[sort]
-        total = self.one("SELECT COUNT(*) n FROM tasks" + where, args)["n"]
-        rows = self.all("SELECT * FROM tasks" + where + " ORDER BY " + order + " LIMIT ? OFFSET ?", (*args, limit, offset))
+        depths={}
+        if hierarchical:
+            # Page whole root families; children cannot land on another page.
+            # If a filter/project excludes a parent, its child becomes a visible root.
+            families=f"""WITH RECURSIVE matched AS (
+                SELECT t.*, {TASK_RELATION_SQL} parent_relation FROM tasks t{where}),
+              roots AS (SELECT * FROM matched t WHERE COALESCE(parent_relation,'')!='subtask'
+                OR NOT EXISTS(SELECT 1 FROM matched p WHERE p.id=json_extract(t.payload,'$.parent_task')))"""
+            total=self.one(families+" SELECT COUNT(*) n FROM roots",args)['n']
+            rows=self.all(families+f""", page AS (SELECT * FROM roots ORDER BY {order} LIMIT ? OFFSET ?),
+              outline(id,depth,lineage) AS (
+                SELECT id,0,','||id||',' FROM page
+                UNION ALL SELECT c.id,o.depth+1,o.lineage||c.id||',' FROM matched c JOIN outline o
+                  ON json_extract(c.payload,'$.parent_task')=o.id
+                  WHERE c.parent_relation='subtask' AND instr(o.lineage,','||c.id||',')=0)
+              SELECT m.*,(SELECT depth FROM outline o WHERE o.id=m.id) outline_depth
+                FROM matched m WHERE id IN(SELECT id FROM outline) ORDER BY {order}""",(*args,limit,offset))
+            children={}
+            for row in rows:
+                if row['outline_depth']:
+                    children.setdefault(json.loads(row['payload'])['parent_task'],[]).append(row)
+            stack=list(reversed([row for row in rows if row['outline_depth']==0]))
+            rows=[]
+            while stack:
+                row=stack.pop();rows.append(row);depths[row['id']]=row['outline_depth']
+                stack.extend(reversed(children.get(row['id'],[])))
+        else:
+            total = self.one("SELECT COUNT(*) n FROM tasks" + where, args)["n"]
+            rows = self.all("SELECT * FROM tasks" + where + " ORDER BY " + order + " LIMIT ? OFFSET ?", (*args, limit, offset))
         summary = self.one(f"SELECT COALESCE(SUM(type='user' AND status NOT IN ('done','cancelled','failed')),0) active,COALESCE(SUM(type='user' AND status='done'),0) done,COALESCE(SUM(type!='user' AND status NOT IN ('done','cancelled','failed')),0) background,COALESCE(SUM(type='user' AND status NOT IN ('done','cancelled','failed') AND {deadline}<julianday(?)),0) overdue,COALESCE(SUM(type='user' AND status NOT IN ('done','cancelled','failed') AND {deadline}>=julianday(?) AND {deadline}<julianday(?)),0) today FROM tasks", (datetime.now(timezone.utc).isoformat(), day_start.isoformat(), day_end.isoformat()))
         return {"items": [self.decode_task(row) for row in rows], "total": total, "offset": offset, "limit": limit,
-                "next_offset": offset + limit if offset + limit < total else None, "summary": summary}
+                "next_offset": offset + limit if offset + limit < total else None, "summary": summary,
+                "depths": depths, "root_count": sum(depth==0 for depth in depths.values()) if hierarchical else len(rows)}
 
     def close(self):
         self.conn.close()

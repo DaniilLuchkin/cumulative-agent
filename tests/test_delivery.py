@@ -9,7 +9,7 @@ import httpx
 
 from cumulative_agent.api import create_app
 from cumulative_agent.coding import git
-from cumulative_agent.domain import Blocked, Completion, Project, TaskCreate
+from cumulative_agent.domain import Blocked, Completion, Project, TaskCreate, TaskPatch
 from cumulative_agent.service import Service
 from test_system import settings
 
@@ -139,6 +139,32 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.model.calls,1)
         self.assertEqual(git(self.source,'rev-parse','HEAD'),commit)
         self.assertTrue(self.marker.exists())
+
+    async def test_changed_request_after_failed_deploy_calls_model_and_delivers_new_patch(self):
+        self.update(deploy_commands=[['/usr/bin/false']])
+        task,run=await self.execute()
+        self.assertEqual(task.status,'failed')
+        self.s.tasks.update(task.id,TaskPatch(description='Implement multiplication instead of addition'))
+
+        async def multiplication(model,prompt,*args):
+            self.assertIn('Implement multiplication instead of addition',prompt)
+            self.model.calls+=1
+            return Completion(text=json.dumps({'summary':'Implement multiplication','changes':[
+                {'path':'calc.py','content':'def add(a, b):\n    return a * b\n'}]}),
+                input_tokens=100,output_tokens=100,cost=.00003)
+        self.model.complete=multiplication
+
+        async def verify_multiplication(tree,commands,timeout):
+            self.assertIn('return a * b',(tree/'calc.py').read_text())
+            return [{'command':commands[0],'status':'passed'}]
+        self.s.coding.sandbox.run=verify_multiplication
+        self.update(deploy_commands=[['/usr/bin/touch',str(self.marker)]])
+        retry=self.s.tasks.control(task.id,'run_next')
+        finished,run=await self.execute(retry)
+        self.assertEqual(finished.status,'done',run['error'])
+        self.assertEqual(self.model.calls,2)
+        self.assertIn('return a * b',(self.source/'calc.py').read_text())
+        self.assertEqual(json.loads(run['result'])['summary'],'Implement multiplication')
 
     async def test_github_push_waits_for_connection_then_flushes(self):
         git(self.source,'remote','set-url','origin','https://github.com/owner/demo')

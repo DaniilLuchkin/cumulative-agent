@@ -143,6 +143,10 @@ class Worker:
             row = db.execute("SELECT * FROM tasks WHERE id=?", (task.id,)).fetchone()
             if not row or row["status"] not in ("ready", "blocked"):
                 return None
+            # A settings save may race with selection in a different API thread.
+            # Re-select the current request instead of executing a stale prompt/patch.
+            if row['updated_at'] != task.updated_at:
+                return None
             if self.repo.decode_task(dict(row)).execution_mode=='human':
                 return None
             if row["status"] == "blocked" and not (row["blocked_reason"] or "").startswith("wait:"):

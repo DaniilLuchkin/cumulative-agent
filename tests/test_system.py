@@ -211,6 +211,9 @@ class DomainTests(unittest.IsolatedAsyncioTestCase):
         run_id = self.s.worker.claim(selected)
         await self.s.worker.execute(selected, run_id)
         self.s.repo.execute("UPDATE tasks SET next_run_at=NULL WHERE id=?", (task.id,))
+        # Claim the current request version; an old selection is now rejected
+        # before reservations, independently of the accumulated budget check.
+        selected.task=self.s.repo.task(task.id)
         with self.assertRaises(Blocked):
             self.s.worker.claim(selected)
         self.assertIsNone(self.s.scheduler.next())

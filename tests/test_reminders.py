@@ -1,8 +1,9 @@
+import asyncio
 import unittest
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from cumulative_agent.domain import Task, TaskCreate, TaskPatch
+from cumulative_agent.domain import Project, Task, TaskCreate, TaskPatch
 from cumulative_agent.intake import parse_task
 from cumulative_agent.reminders import next_deadline
 from cumulative_agent.service import Service
@@ -36,6 +37,24 @@ class ReminderTests(unittest.IsolatedAsyncioTestCase):
         self.s=Service(settings(telegram_owner_ids=[123]),providers={})
     async def asyncTearDown(self):await self.s.stop()
 
+    async def test_commit_recurrence_without_deadline_does_not_stop_other_tasks(self):
+        self.s.projects.register(Project(id='remote',git_repo='https://github.com/example/remote'))
+        repeated=self.s.tasks.create(TaskCreate(title='Every two commits',project='remote',
+            recurrence='project_changes',recurrence_every_changes=2,recurrence_anchor_sha='a'*40,
+            handler='system_report',required_capabilities=[],telegram_owner_id=123))
+        ordinary=self.s.tasks.create(TaskCreate(title='Independent queued task',
+            handler='system_report',required_capabilities=[]))
+        await self.s.worker._tick()
+        await asyncio.gather(*self.s.worker.running.values())
+        self.assertEqual(self.s.repo.task(ordinary.id).status,'done')
+        self.assertFalse(self.s.repo.all("SELECT * FROM system_events WHERE kind='worker_tick_failed'"))
+        self.assertFalse(self.s.repo.all('SELECT * FROM notifications'))
+        self.s.tasks.control(repeated.id,'complete')
+        self.s.reminders.tick();self.s.reminders.tick()
+        child=self.s.repo.task(self.s.repo.get_setting('recurrence_created:'+repeated.id))
+        self.assertIsNone(child.deadline)
+        self.assertEqual(child.recurrence,'project_changes')
+
     async def test_outbox_deduplicates_deadline_and_skips_removed_owner_or_completed_task(self):
         current=datetime.now(timezone.utc)
         task=self.s.tasks.create(TaskCreate(title='Deadline',status='inbox',deadline=current+timedelta(minutes=5),telegram_owner_id=123))
@@ -56,6 +75,17 @@ class ReminderTests(unittest.IsolatedAsyncioTestCase):
         children=self.s.repo.all("SELECT * FROM tasks WHERE json_extract(payload,'$.parent_task')=?",(task.id,))
         self.assertEqual(len(children),1)
         child=self.s.repo.decode_task(children[0]);self.assertEqual(child.status,'inbox');self.assertGreater(child.deadline,current)
+
+    async def test_repeating_subtask_stays_under_its_actual_parent(self):
+        parent=self.s.tasks.create(TaskCreate(title='Personal project task',execution_mode='human'))
+        repeated=self.s.tasks.create(TaskCreate(title='Daily subtask',execution_mode='human',parent_task=parent.id,
+            deadline=datetime.now(timezone.utc)-timedelta(days=1),recurrence='daily'))
+        self.s.repo.execute("UPDATE tasks SET payload=json_remove(payload,'$.parent_relation') WHERE id=?",(repeated.id,))
+        self.s.tasks.control(repeated.id,'complete');self.s.reminders.tick()
+        next_task=self.s.repo.task(self.s.repo.get_setting('recurrence_created:'+repeated.id))
+        self.assertEqual(next_task.parent_task,parent.id)
+        self.assertEqual(next_task.parent_relation,'subtask')
+        self.assertEqual(next_task.recurring_origin,repeated.id)
 
     async def test_weekly_agent_task_waits_until_due_and_failure_does_not_end_series(self):
         current=datetime.now(timezone.utc)

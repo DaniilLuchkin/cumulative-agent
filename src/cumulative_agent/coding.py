@@ -355,7 +355,7 @@ class CodingWorkflow:
         self.stage(run_id, "review", "pending" if changed and not automatic else "done", tests_passed=passed)
         if changed and not automatic:
             proposal = self.tasks.create(TaskCreate(title="Review patch: " + task.title[:450], description=f"Patch artifact: {patch_id}. Tests passed: {passed}. Apply/merge manually after review.",
-                status="inbox", type=task.type, project=task.project, parent_task=task.id, dependencies=[task.id],
+                status="inbox", type=task.type, project=task.project, parent_task=task.id, parent_relation='review', dependencies=[task.id],
                 proposal_action="merge", max_cost=0, required_capabilities=[], idempotency_key="review:" + patch_id))
             report["review_task"] = proposal.id
         report_path = tree.parent / "report.json"; report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2))

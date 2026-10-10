@@ -424,7 +424,7 @@ h2{font-size:var(--text-project)}h3{font-size:var(--text-task)}
 .project-task-list .card-side{width:auto;margin-left:0;gap:3px}
 .project-task-list .completion-toggle,.project-task-list .completed .completion-toggle{width:18px;height:18px}
 .project-task-list .completed .completion-toggle .icon{width:12px;height:12px}
-.project-task-list .task-subtask{margin-left:20px}
+.project-task-list .task-subtask{margin-left:min(calc(var(--task-depth,1)*20px),calc(var(--space-4)*5))}
 .project-compose{min-height:44px;padding-top:9px}
 .project-compose::before{box-sizing:border-box;width:18px;height:18px;top:11px;border-color:var(--muted)}
 .project-draft{font-size:var(--text-task);min-height:29px;padding-left:27px;padding-right:84px}
@@ -481,7 +481,7 @@ h2{font-size:var(--text-project)}h3{font-size:var(--text-task)}
   #open-settings{right:10px}
   .main-content,body.telegram-webapp .main-content,.main-content.tasks-view,body.telegram-webapp .main-content.tasks-view{padding-left:14px;padding-right:14px}
   .task-project-body{padding-left:14px}
-  .project-task-list .task-subtask{margin-left:16px}
+  .project-task-list .task-subtask{margin-left:min(calc(var(--task-depth,1)*16px),calc(var(--space-4)*4))}
   .project-task-list .card-side .task-status{font-size:9px}
 }
 

@@ -21,10 +21,11 @@ def main():
     service = Service(settings, providers={}, client=client)
     service.repo.set_setting("paused", True)
     for project in (Project(id="ui-demo", name="Личное"), Project(id="ui-empty", name="Новый проект")):
-        service.repo.execute("INSERT INTO projects(id,payload) VALUES(?,?)", (project.id, project.model_dump_json()))
+        service.projects.register(project)
     service.tasks.create(TaskCreate(title="Записаться на встречу", status="inbox", execution_mode="human", project="ui-demo", deadline="2026-10-20T09:00:00Z"))
     parent = service.tasks.create(TaskCreate(title="Подготовить план проекта и согласовать следующие шаги с командой", status="inbox", execution_mode="human", project="ui-demo"))
-    service.tasks.create(TaskCreate(title="Собрать примеры и вопросы", status="inbox", execution_mode="human", project="ui-demo", parent_task=parent.id))
+    child=service.tasks.create(TaskCreate(title="Собрать примеры и вопросы", status="inbox", execution_mode="human", project="ui-demo", parent_task=parent.id, priority=30))
+    service.tasks.create(TaskCreate(title="Уточнить один вопрос перед встречей", execution_mode="human", project="ui-demo", parent_task=child.id, priority=40))
     service.tasks.create(TaskCreate(title="Проверить отчёт с помощью AI", status="ready", execution_mode="ai", project="ui-demo"))
     service.tasks.create(TaskCreate(title="Разобрать заметки", status="inbox", execution_mode="human", project="ui-demo", recurrence="weekly", deadline="2026-10-21T15:00:00Z"))
     completed = service.tasks.create(TaskCreate(title="Отправить материалы", status="inbox", execution_mode="human", project="ui-demo"))

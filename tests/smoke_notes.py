@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from fastapi.testclient import TestClient
 from playwright.sync_api import expect, sync_playwright
 
-from cumulative_agent.domain import Project, TaskCreate
+from cumulative_agent.domain import Project, TaskCreate, TaskPatch
 from cumulative_agent.api import create_app
 from cumulative_agent.service import Service
 from test_system import MockProvider, settings
@@ -79,11 +79,25 @@ def main():
             assert gear['x']+gear['width']>width*.75 and gear['y']<50
             expect(page.locator('#views [data-view=projects]')).to_have_count(0)
             expect(page.locator('#views [data-view=chat]')).to_have_count(0)
+            # A blank-canvas tap starts a personal reminder in the default list.
+            canvas=page.locator('.main-content').bounding_box();blank_x=canvas['x']+canvas['width']-10
+            page.mouse.click(blank_x,740)
+            default=page.locator('.task-project[data-project-id=other]')
+            expect(default.locator('.project-draft')).to_be_focused()
+            default.locator('.project-draft').fill('Тап по экрану '+str(width))
+            default.locator('.project-draft').press('Enter')
+            expect(default.locator('.task-title').filter(has_text='Тап по экрану '+str(width))).to_be_visible()
+            default.locator('.project-toggle').click()
             group=page.locator('.task-project[data-project-id=empty]')
             toggle=group.locator('.project-toggle');toggle.click()
             expect(toggle).to_have_attribute('aria-expanded','true')
             draft=group.locator('.project-draft')
             expect(draft).to_be_visible()
+            page.mouse.click(blank_x,740)
+            expect(draft).to_be_focused()
+            draft.evaluate('el=>el.blur()')
+            page.mouse.move(blank_x,740);page.mouse.down();page.mouse.move(blank_x-30,725);page.mouse.up()
+            expect(draft).not_to_be_focused()
             if width==1280:expect(group.locator('.task-card')).to_have_count(0)
             draft.fill('Задача '+str(width)+'\nДетали <img src=x onerror=alert(1)>')
             if width==390:lose_response=True
@@ -176,6 +190,12 @@ def main():
             expect(page.locator('#editor')).to_be_hidden()
             sub=service.repo.decode_task(service.repo.all("SELECT * FROM tasks WHERE json_extract(payload,'$.title')=?",('Личная подзадача '+str(width),))[0])
             assert (sub.parent_task,sub.execution_mode,sub.status)==(ai.id,'human','inbox')
+            service.tasks.update(sub.id,TaskPatch(priority=1000))
+            toggle.click();toggle.click()
+            subrow=group.locator('.task-card[data-task-id="'+sub.id+'"]')
+            expect(subrow).to_be_visible()
+            expect(subrow).to_have_attribute('data-task-depth','1')
+            page.wait_for_function('([child,parent])=>document.querySelector(`[data-task-id="${child}"]`)?.previousElementSibling?.dataset.taskId===parent',arg=[sub.id,ai.id])
             # Dismissing AI configuration retains the text as a personal draft.
             draft.fill('Не потерять черновик');group.locator('.draft-ai-choice input').check()
             expect(page.locator('#editor')).to_be_visible()
@@ -185,9 +205,21 @@ def main():
             page.get_by_role('button',name='Добавить проект',exact=True).click()
             dialog=page.get_by_role('dialog',name='Добавить проект',exact=True)
             dialog.locator('[name=name]').fill('Проект '+str(width))
-            dialog.locator('[name=url]').fill('https://github.com/example/project-'+str(width))
             dialog.get_by_role('button',name='Добавить проект',exact=True).click()
             expect(page.locator('.project-name').filter(has_text='Проект '+str(width))).to_be_visible()
+            personal=next(p for p in service.projects.list() if p.name=='Проект '+str(width))
+            assert personal.path is None and personal.git_repo is None
+            if width==1280:
+                personal_ids=[]
+                for name in ('Домашние дела','Личные планы'):
+                    page.get_by_role('button',name='Добавить проект',exact=True).click()
+                    dialog=page.get_by_role('dialog',name='Добавить проект',exact=True)
+                    dialog.locator('[name=name]').fill(name)
+                    dialog.get_by_role('button',name='Добавить проект',exact=True).click()
+                    expect(page.locator('.project-name').filter(has_text=name)).to_be_visible()
+                    personal_ids.append(next(p.id for p in service.projects.list() if p.name==name))
+                assert len(set(personal_ids))==2
+                expect(page.locator('.project-name').filter(has_text='Домашние дела')).to_be_visible()
             expect(draft).to_have_value('Не потерять черновик')
             page.locator('#open-settings').click()
             expect(page.locator('#settings-panel')).to_be_visible()

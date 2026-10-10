@@ -17,7 +17,7 @@ export function onLongPress(element,open){
 }
 
 export function createTaskGroups(root,{api,toast,renderRows,onProjectSettings,onSaved,isAuthorized,onAiConfigure}){
-  const groups=new Map();let generation=0;
+  const groups=new Map();let generation=0,activeProjectId=null;
   function create(project){
     const section=node('section','task-project');section.dataset.projectId=project.id;
     const heading=node('div','task-project-heading');
@@ -42,6 +42,7 @@ export function createTaskGroups(root,{api,toast,renderRows,onProjectSettings,on
     const prev=node('button','link-button','← Назад'),next=node('button','link-button','Дальше →'),range=node('span');prev.type=next.type='button';pagination.append(prev,range,next);
     body.append(feedback,list,form,pagination);section.append(heading,body);
     const group={project,section,toggle,name,settings,body,list,feedback,form,input,save,pagination,prev,next,range,offset:0,request:0,page:null,signature:null,draftRequest:null,saving:false};
+    section.addEventListener('pointerdown',()=>{activeProjectId=group.project.id;});
     toggle.onclick=()=>{const open=body.hidden;body.hidden=!open;toggle.setAttribute('aria-expanded',String(open));if(open)load(group);};
     prev.onclick=()=>{group.offset=Math.max(0,group.offset-50);load(group);};
     next.onclick=()=>{if(group.page?.next_offset!==null){group.offset=group.page.next_offset;load(group);}};
@@ -77,15 +78,15 @@ export function createTaskGroups(root,{api,toast,renderRows,onProjectSettings,on
   async function load(group){
     const request=++group.request,version=generation;
     try{
-      const query=new URLSearchParams({status:'all',kind:'all',project:group.project.id,sort:'priority',limit:'50',offset:String(group.offset)});
+      const query=new URLSearchParams({status:'all',kind:'all',project:group.project.id,sort:'priority',hierarchical:'true',limit:'50',offset:String(group.offset)});
       const page=await api('task-list?'+query);
       if(version!==generation||request!==group.request||!isAuthorized())return;
       if(page.total&&group.offset>=page.total){group.offset=0;return load(group);}
       group.page=page;group.feedback.textContent='';
-      const signature=JSON.stringify(page.items);
-      if(group.signature!==signature){renderRows(group.list,page.items);group.signature=signature;}
+      const signature=JSON.stringify([page.items,page.depths]);
+      if(group.signature!==signature){renderRows(group.list,page.items,page.depths);group.signature=signature;}
       group.pagination.hidden=page.total<=page.limit;group.prev.disabled=group.offset===0;group.next.disabled=page.next_offset===null;
-      group.range.textContent=`${page.total?group.offset+1:0}–${group.offset+page.items.length} из ${page.total}`;
+      group.range.textContent=`${page.total?group.offset+1:0}–${group.offset+page.root_count} из ${page.total}`;
     }catch(error){if(version===generation&&request===group.request&&isAuthorized())group.feedback.textContent=error.message;}
   }
   return {
@@ -99,7 +100,16 @@ export function createTaskGroups(root,{api,toast,renderRows,onProjectSettings,on
       });
       await Promise.all([...groups.values()].filter(group=>!group.body.hidden).map(load));
     },
-    async expand(id){const group=groups.get(id);if(!group)return;group.body.hidden=false;group.toggle.setAttribute('aria-expanded','true');await load(group);},
-    reset(){generation++;groups.clear();root.replaceChildren();}
+    async expand(id){const group=groups.get(id);if(!group)return;activeProjectId=id;group.body.hidden=false;group.toggle.setAttribute('aria-expanded','true');await load(group);},
+    focusDraft(){
+      const group=groups.get(activeProjectId)||[...groups.values()].find(item=>!item.body.hidden)||groups.get('other')||groups.values().next().value;
+      if(!group)return;
+      activeProjectId=group.project.id;
+      const opening=group.body.hidden;group.body.hidden=false;group.toggle.setAttribute('aria-expanded','true');
+      // Focus during the tap itself so mobile WebViews can open the keyboard.
+      group.input.focus({preventScroll:true});group.input.scrollIntoView({block:'nearest'});
+      if(opening)load(group).then(()=>{if(document.activeElement===group.input)group.input.scrollIntoView({block:'nearest'});});
+    },
+    reset(){generation++;activeProjectId=null;groups.clear();root.replaceChildren();}
   };
 }

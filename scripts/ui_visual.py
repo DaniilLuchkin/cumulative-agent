@@ -114,7 +114,7 @@ def main():
                     expect(page.locator("#task-list .project-toggle").first).to_be_visible()
                     for project in ("ui-demo", "ui-empty"):
                         page.locator(f'.task-project[data-project-id="{project}"] .project-toggle').click()
-                    expect(page.locator(".task-card")).to_have_count(6)
+                    expect(page.locator(".task-card")).to_have_count(7)
                     prefix = f"{size}-{theme}-"
                     if args.screen in ("settings", "resources"):
                         page.locator("#open-settings").click()

@@ -9,7 +9,7 @@ export function renderProjects(root,data,{api,reload,toast,onTasks,onNewTask}){
     const card=el('article',undefined,'project-card');
     const heading=el('div',undefined,'project-card-heading');
     const title=el('h2',project.name||project.id);heading.append(title);
-    const type=builtin.has(project.id)?'Системный':project.path?'На сервере':'На GitHub';
+    const type=builtin.has(project.id)?'Системный':project.path?'На сервере':project.git_repo?'На GitHub':'Личный список';
     heading.append(el('span',type,'project-kind'));card.append(heading);
     if(project.description)card.append(el('p',project.description,'muted'));
     const meta=el('div',undefined,'project-card-meta');
@@ -41,7 +41,7 @@ export function renderProjects(root,data,{api,reload,toast,onTasks,onNewTask}){
       }catch(error){toast(error.message,true);}finally{link.disabled=false;}};
     }
     card.append(actions);list.append(card);
-    if(!builtin.has(project.id)){
+    if(!builtin.has(project.id)&&(project.path||project.git_repo)){
       const details=el('details',undefined,'project-settings editor-advanced');details.append(el('summary','Настроить работу агента'));card.append(details);
       const form=el('form',undefined,'settings-form');details.append(form);
       const enabledLabel=el('label','Разрешить работу агента с кодом');
@@ -71,16 +71,15 @@ export function renderProjects(root,data,{api,reload,toast,onTasks,onNewTask}){
   add.append(el('summary','Добавить проект','project-add-button'));
   const form=el('form',undefined,'settings-form');add.append(form);
   for(const [id,label,placeholder] of [['name','Название','Мой проект'],['path','Путь на сервере (если есть)','/home/ubuntu/projects/my-project'],['url','Ссылка GitHub (если есть)','https://github.com/owner/repo']]){
-    const field=el('label',label);const input=el('input');input.name=id;input.placeholder=placeholder;input.maxLength=500;field.append(input);form.append(field);
+    const field=el('label',label);const input=el('input');input.name=id;input.placeholder=placeholder;input.maxLength=id==='name'?120:500;field.append(input);form.append(field);
   }
   form.elements.name.required=true;
   const submit=el('button','Добавить проект','button primary');submit.type='submit';form.append(submit);
   form.onsubmit=async event=>{event.preventDefault();submit.disabled=true;try{
     const name=form.elements.name.value.trim(),path=form.elements.path.value.trim(),url=form.elements.url.value.trim();
-    if(!path&&!url)throw new Error('Укажите путь на сервере или ссылку GitHub.');
     const candidate=url.split('/').filter(Boolean).at(-1)||path.split('/').filter(Boolean).at(-1)||name;
     let id=candidate.toLowerCase().replace(/\.git$/,'').replace(/[^a-z0-9_-]+/g,'-').replace(/^-|-$/g,'').slice(0,70)||'project';
-    if(data.projects.some(project=>project.id===id))id+='-'+crypto.randomUUID().slice(0,6);
+    if((data.knownProjects||data.projects).some(project=>project.id===id))id+='-'+crypto.randomUUID().slice(0,6);
     await api('projects',{method:'POST',body:{id,name,path:path||null,git_repo:url||null}});
     toast('Проект добавлен');await reload();
   }catch(error){toast(error.message,true);submit.disabled=false;}};

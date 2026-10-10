@@ -83,7 +83,7 @@ function updateProjectSelectors(){
 $('login-form').addEventListener('submit', async event => { event.preventDefault(); const token = $('access-token').value.trim(); if (token) await login('Bearer ' + token); });
 $('logout').onclick = () => logout();
 
-function renderTaskRows(root,tasks) {
+function renderTaskRows(root,tasks,depths={}) {
   const fragment = document.createDocumentFragment();
   for (const task of tasks) {
     const row = $('task-template').content.cloneNode(true), card = row.querySelector('.task-card'), content = row.querySelector('.task-content'), complete = row.querySelector('.completion-toggle');
@@ -99,7 +99,8 @@ function renderTaskRows(root,tasks) {
     priority.hidden=task.priority<=10;
     const status = row.querySelector('.task-status'); status.textContent = task.status==='running'?'Выполняется':task.run_next_requested_at && task.status==='ready' ? 'Следующая' : task.recurrence==='project_changes'&&task.status==='ready'?'Ждёт изменений':task.status==='ready'&&task.start_after&&new Date(task.start_after)>new Date()?'Запланирована':statusLabels[task.status]; status.classList.add(task.status);
     if(task.status==='running')card.classList.add('task-running');
-    if(task.parent_task)card.classList.add('task-subtask');
+    const depth=depths[task.id]||0;card.dataset.taskDepth=String(depth);
+    if(depth){card.classList.add('task-subtask');card.style.setProperty('--task-depth',String(depth));}
     const executor=row.querySelector('.executor-badge');executor.textContent=task.execution_mode==='ai'?'AI':'Лично';executor.classList.toggle('ai',task.execution_mode==='ai');
     if(task.execution_mode==='human'&&task.status==='inbox')status.hidden=true;
     content.setAttribute('aria-label',`Открыть задачу: ${task.title}`); content.onclick = () => openTask(task.id,'summary');onLongPress(card,()=>openTask(task.id));
@@ -117,6 +118,22 @@ function renderTaskRows(root,tasks) {
 }
 const taskGroups=createTaskGroups($('task-list'),{api,toast,renderRows:renderTaskRows,onProjectSettings:openProjectSettings,
   onSaved:()=>tg?.HapticFeedback?.notificationOccurred('success'),onAiConfigure:options=>newTask(options),isAuthorized:()=>!!authorization});
+const taskCanvas=$('workspace').querySelector('.main-content');
+let canvasGesture=null;
+taskCanvas.addEventListener('pointerdown',event=>{
+  canvasGesture=event.button===0?{x:event.clientX,y:event.clientY,moved:false}:null;
+});
+taskCanvas.addEventListener('pointermove',event=>{
+  if(canvasGesture&&Math.hypot(event.clientX-canvasGesture.x,event.clientY-canvasGesture.y)>10)canvasGesture.moved=true;
+});
+taskCanvas.addEventListener('pointercancel',()=>{canvasGesture=null;});
+taskCanvas.addEventListener('click',event=>{
+  const gesture=canvasGesture;canvasGesture=null;
+  if(!gesture||gesture.moved||state.view!=='active'||!authorization||$('editor').open||projectDialog?.open)return;
+  if(event.target.closest('button,a,input,select,textarea,label,summary,dialog,[contenteditable],.task-card,.task-project-heading,.group-pagination'))return;
+  if(window.getSelection()?.toString())return;
+  taskGroups.focusDraft();
+});
 async function loadTasks(){
   if(!authorization)return;
   const resources=state.view==='resources',settings=state.view==='settings';
@@ -147,7 +164,7 @@ async function showProjectDialog(projectId=null){
     const dismiss=()=>{dialog.close();dialog.remove();if(projectDialog===dialog)projectDialog=null;updateBackButton();};close.onclick=dismiss;
     dialog.addEventListener('cancel',event=>{event.preventDefault();dismiss();});header.append(heading,close);dialog.append(header);
     const body=document.createElement('div');body.className='resource-dialog-body';dialog.append(body);
-    renderProjects(body,{...data,projects:project?[project]:[]},{api,toast,reload:async()=>{dismiss();await loadTasks();},
+    renderProjects(body,{...data,knownProjects:data.projects,projects:project?[project]:[]},{api,toast,reload:async()=>{dismiss();await loadTasks();},
       onTasks:async id=>{dismiss();await taskGroups.expand(id);},onNewTask:id=>{dismiss();newTask({projectId:id});}});
     if(project){body.querySelector('.project-add')?.remove();const details=body.querySelector('.project-settings');if(details)details.open=true;
       const refresh=document.createElement('button');refresh.type='button';refresh.className='button secondary';refresh.textContent='Обновить список проектов';refresh.onclick=async()=>{refresh.disabled=true;try{await api('projects/discover',{method:'POST'});dismiss();await loadTasks();}catch(error){toast(error.message,true);refresh.disabled=false;}};body.append(refresh);
@@ -445,9 +462,10 @@ function renderMessages(root,messages) {
 }
 function renderSubtasks(detail) {
   const list=$('subtasks-list');list.replaceChildren();
-  if(detail.task.parent_task){const b=document.createElement('button');b.type='button';b.className='link-button';b.textContent='← Открыть родительскую задачу';b.onclick=()=>openTask(detail.task.parent_task);list.append(b);}
+  if(detail.task.parent_task){const b=document.createElement('button');b.type='button';b.className='link-button';b.textContent=detail.task.parent_relation==='subtask'?'← Открыть родительскую задачу':'← Открыть исходную задачу';b.onclick=()=>openTask(detail.task.parent_task);list.append(b);}
   for(const task of detail.subtasks){const b=document.createElement('button');b.type='button';b.className='subtask-row';b.textContent=task.title+' · '+statusLabels[task.status];b.onclick=()=>openTask(task.id);list.append(b);}
   if(!detail.subtasks.length){const p=document.createElement('p');p.className='field-note';p.textContent='Подзадач пока нет. Создайте их здесь или из чата.';list.append(p);}
+  for(const task of detail.related_tasks||[]){const b=document.createElement('button');b.type='button';b.className='subtask-row';const label={recurrence:'Повторение',retry:'Повторный запуск',chat:'Ответ в чате',review:'Рассмотрение'}[task.parent_relation]||'Связанная задача';b.textContent=label+': '+task.title+' · '+statusLabels[task.status];b.onclick=()=>openTask(task.id);list.append(b);}
 }
 async function loadChat(id,generation=editorGeneration) {
   const [chat,detail]=await Promise.all([api('tasks/'+id+'/chat'),api('tasks/'+id)]);

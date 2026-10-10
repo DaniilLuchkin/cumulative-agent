@@ -265,13 +265,13 @@ def create_app(settings: Settings | None = None, service: Service | None = None,
                         kind: Literal["all", "user", "background"] = "user", project: str | None = None,
                         search: str = Query(default="", max_length=500), sort: Literal["priority", "deadline", "created", "updated"] = "priority",
                         due: Literal["all", "today", "overdue"] = "all", day_start: datetime | None = None, day_end: datetime | None = None,
-                        limit: int = Query(default=100, ge=1, le=200), offset: int = Query(default=0, ge=0), s: Service = Depends(svc)):
+                        limit: int = Query(default=100, ge=1, le=200), offset: int = Query(default=0, ge=0), hierarchical: bool = False, s: Service = Depends(svc)):
         start = day_start or datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
         end = day_end or start + timedelta(days=1)
         if start.tzinfo is None or end.tzinfo is None or not timedelta(hours=20) <= end - start <= timedelta(hours=28):
             raise HTTPException(422, "day_start/day_end must be timezone-aware bounds of a local day")
         return s.repo.task_page(status=status, kind=kind, project=project, search=search, sort=sort, due=due,
-                                day_start=start, day_end=end, limit=limit, offset=offset)
+                                day_start=start, day_end=end, limit=limit, offset=offset, hierarchical=hierarchical)
 
     @app.get("/api/tasks", dependencies=auth)
     async def tasks(status: str | None = None, limit: int = 200, s: Service = Depends(svc)):
@@ -281,7 +281,7 @@ def create_app(settings: Settings | None = None, service: Service | None = None,
     async def create(spec: TaskCreate, request: Request, s: Service = Depends(svc)):
         if spec.recurrence=='project_changes' and spec.project:
             project=s.projects.get(spec.project)
-            if project and not project.path:
+            if project and project.git_repo and not project.path:
                 spec.recurrence_anchor_sha=await s.integrations.github_head(project)
         if getattr(request.state,"owner_id",None):
             spec.telegram_owner_id=request.state.owner_id
@@ -307,13 +307,16 @@ def create_app(settings: Settings | None = None, service: Service | None = None,
         for artifact in artifacts: artifact["metadata"] = json.loads(artifact["metadata"])
         events = s.repo.all("SELECT * FROM system_events WHERE task_id=? ORDER BY id DESC LIMIT 50", (task_id,))
         for event in events: event["metadata"] = json.loads(event["metadata"])
+        children=s.repo.child_tasks(task_id)
         progress=None
         if task.recurrence=='project_changes' and task.project and task.recurrence_anchor_sha:
             from .project_catalog import commits_since
             project=s.projects.get(task.project)
             count=(commits_since(project.path,task.recurrence_anchor_sha) if project.path else s.repo.get_setting('github_change_count:'+task.id)) if project else None
             progress={'current':count,'target':task.recurrence_every_changes}
-        return {"project_approvals": s.repo.all("SELECT a.*,p.expires_at,p.run_id FROM approvals a JOIN project_permissions p ON p.approval_id=a.id WHERE a.task_id=? ORDER BY a.rowid DESC",(task_id,)), "task": task, "recurrence_progress":progress,"runs": runs, "stages":stages, "artifacts":artifacts, "evaluations":s.repo.all('SELECT e.* FROM run_evaluations e JOIN task_runs r ON r.id=e.run_id WHERE r.task_id=?',(task_id,)), "attachments": s.repo.all("SELECT * FROM attachments WHERE task_id=?", (task_id,)), "events": events, "subtasks": [s.repo.decode_task(t) for t in s.repo.all("SELECT * FROM tasks WHERE json_extract(payload,'$.parent_task')=?", (task_id,))]}
+        return {"project_approvals": s.repo.all("SELECT a.*,p.expires_at,p.run_id FROM approvals a JOIN project_permissions p ON p.approval_id=a.id WHERE a.task_id=? ORDER BY a.rowid DESC",(task_id,)), "task": task, "recurrence_progress":progress,"runs": runs, "stages":stages, "artifacts":artifacts, "evaluations":s.repo.all('SELECT e.* FROM run_evaluations e JOIN task_runs r ON r.id=e.run_id WHERE r.task_id=?',(task_id,)), "attachments": s.repo.all("SELECT * FROM attachments WHERE task_id=?", (task_id,)), "events": events,
+                "subtasks":[child for child in children if child.parent_relation=='subtask'],
+                "related_tasks":[child for child in children if child.parent_relation!='subtask']}
 
     @app.get("/api/artifacts/{artifact_id}", dependencies=auth)
     async def artifact(artifact_id: str, s: Service = Depends(svc)):
@@ -329,7 +332,7 @@ def create_app(settings: Settings | None = None, service: Service | None = None,
         current=s.repo.task(task_id)
         if current and patch.recurrence=='project_changes' and (current.recurrence!='project_changes' or patch.project!=current.project or patch.recurrence_every_changes!=current.recurrence_every_changes):
             project=s.projects.get(patch.project or current.project)
-            if project and not project.path:await s.integrations.github_head(project)
+            if project and project.git_repo and not project.path:await s.integrations.github_head(project)
         return s.tasks.update(task_id, patch)
 
     @app.post("/api/tasks/{task_id}/control", dependencies=auth)
@@ -368,10 +371,11 @@ def create_app(settings: Settings | None = None, service: Service | None = None,
         parent=s.repo.task(task_id)
         if not parent:raise KeyError(task_id)
         data.parent_task=task_id
+        data.parent_relation='subtask'
         if data.project is None:data.project=parent.project
         if data.recurrence=='project_changes':
             project=s.projects.get(data.project)
-            if project and not project.path:data.recurrence_anchor_sha=await s.integrations.github_head(project)
+            if project and project.git_repo and not project.path:data.recurrence_anchor_sha=await s.integrations.github_head(project)
         data.telegram_owner_id=getattr(request.state,'owner_id',None) or parent.telegram_owner_id
         return s.tasks.create(data)
 

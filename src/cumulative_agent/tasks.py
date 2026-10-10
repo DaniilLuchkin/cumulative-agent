@@ -8,6 +8,8 @@ from .domain import Conflict, Project, Task, TaskCreate, TaskPatch, now
 from .repository import Repository
 from .project_catalog import git_meta, github_url, local_repositories
 
+WORKFLOW_INPUT_FIELDS = ('title', 'description', 'project', 'complexity', 'preferred_model', 'execution_mode', 'handler')
+
 
 class TaskManager:
     def __init__(self, repo: Repository, wake=lambda: None):
@@ -38,6 +40,8 @@ class TaskManager:
                 project_row = db.execute("SELECT payload FROM projects WHERE id=?", (task.project,)).fetchone()
                 project = Project.model_validate_json(project_row["payload"]) if project_row else None
                 if not project:raise ValueError('Неизвестный проект')
+                if not project.path and not project.git_repo:
+                    raise ValueError('Для повторения по коммитам подключите репозиторий проекта.')
                 head = git_meta(project.path, "rev-parse", "HEAD") if project.path else self.repo.get_setting('github_head:'+project.id) or spec.recurrence_anchor_sha
                 if not head or len(head) != 40:
                     raise ValueError("Не удалось определить текущий коммит проекта; подключите GitHub")
@@ -106,7 +110,7 @@ class TaskManager:
             if previous.status not in ("failed", "cancelled", "done") or previous.proposal_action:
                 raise ValueError("Retry requires a finished safe task")
             values = {key: getattr(previous, key) for key in TaskCreate.model_fields}
-            values.update(status="ready", parent_task=task_id, recurring_origin=None, recurrence=None,
+            values.update(status="ready", parent_task=task_id, parent_relation='retry', recurring_origin=None, recurrence=None,
                           idempotency_key=f"explicit-retry:{task_id}:{previous.updated_at}")
             result = self.create(TaskCreate(**values))
             checkpoint=self.repo.one('SELECT payload FROM workflow_checkpoints WHERE task_id=?',(task_id,))
@@ -189,7 +193,7 @@ class TaskManager:
             task = self.repo.decode_task(dict(row))
             if expected is not None and task.updated_at != expected:
                 raise Conflict("Задача изменилась. Откройте её заново перед сохранением.")
-            if task.status in ("running", "done") and any(field in changes and changes[field] != getattr(task, field) for field in ("title", "description", "project", "complexity", "preferred_model", "execution_mode", "handler")):
+            if task.status in ("running", "done") and any(field in changes and changes[field] != getattr(task, field) for field in WORKFLOW_INPUT_FIELDS):
                 raise Conflict("Содержимое выполняемой или завершённой задачи менять нельзя. Дедлайн и приоритет доступны.")
             if task.proposal_action and 'execution_mode' in changes and changes['execution_mode']!=task.execution_mode:
                 raise Conflict('Предложение требует отдельного рассмотрения.')
@@ -202,7 +206,7 @@ class TaskManager:
                 updated.attempts=0;updated.transient_retries=0
                 self.repo.set_setting('cancel_requested:'+task_id,False)
                 self.repo.set_setting('telegram_notified:'+task_id,False)
-            if updated.execution_mode!=task.execution_mode or updated.handler!=task.handler:
+            if any(getattr(updated,field)!=getattr(task,field) for field in WORKFLOW_INPUT_FIELDS):
                 db.execute('DELETE FROM workflow_checkpoints WHERE task_id=?',(task_id,))
             if updated.handler!=task.handler:
                 updated.required_capabilities={'llm':['general'],'coding':['coding'],'project_tests':[]}[updated.handler]
@@ -222,6 +226,8 @@ class TaskManager:
                 project_row = db.execute("SELECT payload FROM projects WHERE id=?",(updated.project,)).fetchone()
                 project = Project.model_validate_json(project_row['payload']) if project_row else None
                 if not project:raise ValueError('Неизвестный проект')
+                if not project.path and not project.git_repo:
+                    raise ValueError('Для повторения по коммитам подключите репозиторий проекта.')
                 updated.recurrence_anchor_sha = git_meta(project.path,'rev-parse','HEAD') if project.path else self.repo.get_setting('github_head:'+project.id)
                 if not updated.recurrence_anchor_sha:raise ValueError('Не удалось определить текущий коммит проекта')
             db.execute("UPDATE tasks SET payload=?,priority=?,status=?,blocked_reason=?,next_run_at=?,updated_at=? WHERE id=?", (updated.model_dump_json(), updated.priority, updated.status, updated.blocked_reason, updated.next_run_at, updated.updated_at, task_id))
@@ -322,8 +328,10 @@ class ProjectRegistry:
             if not path.is_dir() or not any(path == root or root in path.parents for root in roots):
                 raise ValueError("Project path must be inside a configured project_roots directory")
             project.path = str(path)
-        elif not project.git_repo:
-            raise ValueError('Удалённому проекту нужен GitHub-репозиторий')
+        elif not project.git_repo and (project.allowed_actions or project.share_code_with_llm
+                                       or project.test_commands or project.test_runtime
+                                       or project.deploy_commands or project.local_deploy_target):
+            raise ValueError('Для работы с кодом подключите репозиторий проекта.')
         if project.git_repo:
             project.git_repo=github_url(project.git_repo)
             if not project.git_repo:raise ValueError('Поддерживаются только ссылки на репозитории github.com')

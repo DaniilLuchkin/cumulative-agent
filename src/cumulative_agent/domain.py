@@ -27,6 +27,7 @@ class TaskCreate(BaseModel):
     preferred_model: str | None = None
     max_cost: float | None = Field(default=None, ge=0)
     parent_task: str | None = None
+    parent_relation: Literal['subtask', 'recurrence', 'retry', 'chat', 'review'] | None = None
     dependencies: list[str] = Field(default_factory=list, max_length=100)
     max_steps: int = Field(default=1, ge=1, le=20)
     max_tokens: int = Field(default=4096, ge=128, le=200000)
@@ -49,6 +50,14 @@ class TaskCreate(BaseModel):
 
     @model_validator(mode="after")
     def aware_deadline(self):
+        if self.parent_task and self.parent_relation is None:
+            key=self.idempotency_key or ''
+            self.parent_relation=('recurrence' if self.recurring_origin else
+                                  'retry' if key.startswith('explicit-retry:') else
+                                  'chat' if key.startswith('chat:') else
+                                  'review' if self.proposal_action else 'subtask')
+        if not self.parent_task and self.parent_relation is not None:
+            raise ValueError('parent_relation requires a parent task')
         if self.execution_mode is None:
             manual_inbox=getattr(self,'completed_manually',False) and getattr(self,'manual_previous_status',None)=='inbox'
             self.execution_mode='human' if self.status=='inbox' or manual_inbox else 'ai'
